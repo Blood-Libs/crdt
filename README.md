@@ -3,11 +3,7 @@
 Pure Blood (`v0.0.26`) suite of state-based (CvRDT), op-based (CmRDT), and delta-state Conflict-free Replicated Data Types with deterministic binary serialization — zero dependencies, `caps: []`, `0 unsafe`, and ready for native, BIR VM, and `wasm32-unknown-unknown` edge/local-first workloads.
 
 <!-- blood-libs:install:start -->
-## Install
-
-```sh
-blood pkg add github:Blood-Libs/crdt@v0.1.0
-```
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/crdt@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 ## Quick Start
@@ -106,6 +102,27 @@ Every CRDT in `crdt` `v0.1.0` is property-tested with `std.Tape` (100+ seeds ver
 4. **Caller-supplied timestamps for LWW:** `LWWReg` and `LWWMap` intentionally require caller-supplied `(timestamp, actor)` stamps (e.g., HLC or Lamport clock) to stay `caps: []` and deterministic.
 5. **Upstream `rust-crdt` types deferred:** `MaxReg`, `MinReg`, `MerkleReg` (requires SHA-3/Keccak), `GList`, and rational-identifier LSEQ `List` are not included in `v0.1.0` (`RgaText` serves as the sequence/text CRDT).
 6. **Codec type specialization:** Generic containers (`LWWReg`, `MVReg`, `Orswot`) expose wire codecs specialized for `str` payloads (`encode_*_str`/`decode_*_str`) alongside `VClock`, `DotContext`, `GCounter`, `PNCounter`, `RgaText`, and recursive `ORMap`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rust-crdt/rust-crdt` (`crdts` 7.3.2) using identical fixtures, identical FNV-1a 64-bit output checksums (`11224948205946124733`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Simulate 2,220 distributed CRDT operations across 4 replicas under partitions and gossip merges (`VClock`, `PNCounter`, `MVReg<u64>`, `Orswot<u64>`), verifying exact multi-replica convergence.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.410 ms/call | 1.815 ms/call | **Blood 1.29× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1936 KiB | 2032 KiB | -5% |
+| **Native ELF binary** (stripped release) | 257.5 KiB | 380.2 KiB | -32% |
+| **Release build time** (cold) | 3.6s | 9.5s | 2.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.711 ms/call | 2.693 ms/call | Rust 1.38× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 132.4 KiB / **41.7 KiB** | 94.9 KiB / 32.0 KiB | 30% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 70.2 KiB / **26.6 KiB** | 58.3 KiB / 25.9 KiB | 3% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0` (1.85s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Sorted-vector `VClock`s, 128-bit integer counters (no heap `BigInt`), and arena `BTreeMap` `Orswot`s make Blood **1.29× faster natively** (`1.410 ms` vs `1.815 ms`) with -32% ELF and -5% RSS (Rust `crdts` leads **1.38×** in WASM32). Also includes `ORMap`, `LWWMap`, collaborative `RgaText`, and a deterministic binary codec.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
