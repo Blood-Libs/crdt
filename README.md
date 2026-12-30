@@ -1,5 +1,7 @@
 # crdt
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/crdt.svg)](https://bloodpkg.org/pkg/blood-libs/crdt/)
+
 Pure Blood (`v0.0.26`) suite of state-based (CvRDT), op-based (CmRDT), and delta-state Conflict-free Replicated Data Types with deterministic binary serialization — zero dependencies, `caps: []`, `0 unsafe`, and ready for native, BIR VM, and `wasm32-unknown-unknown` edge/local-first workloads.
 
 <!-- blood-libs:install:start -->
