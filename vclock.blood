@@ -1,0 +1,673 @@
+/// Causality primitives for state-based (CvRDT) and op-based (CmRDT) CRDTs:
+/// `Dot`, `VClock`, `DotRange`, `ClockOrder`, `ReadCtx`/`AddCtx`/`RmCtx`, and `DotContext`.
+///
+/// `VClock` stores entries in a compact sorted `Vec<Dot>` with strictly positive counters,
+/// giving O(log n) binary-search lookups and single-pass O(n + m) merge, comparison,
+/// intersection, greatest-lower-bound, and reset-remove without hash-map overhead.
+namespace crdt
+
+/// Derives a deterministic 64-bit actor identifier from a replica name string.
+@inline
+pub fn actor_id(name: str) -> u64 {
+    std.Hash.hash(name)
+}
+
+/// Causal comparison result between two vector clocks or dots.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ClockOrder {
+    Less,
+    Equal,
+    Greater,
+    Concurrent,
+}
+
+/// Version marker `(actor, counter)` for a single replica event.
+/// `std.Ord` orders canonically by `actor` ascending, then `counter` ascending.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Default)
+pub struct Dot {
+    pub actor: u64,
+    pub counter: u64,
+}
+
+/// Constructs a `Dot` for `(actor, counter)`.
+@inline
+pub fn Dot.new(actor: u64, counter: u64) -> Dot {
+    Dot { actor, counter }
+}
+
+/// Returns the successor dot `(d.actor, d.counter + 1)` (saturating at `u64.MAX`).
+@inline
+pub fn Dot.inc(d: Dot) -> Dot {
+    Dot { actor: d.actor, counter: d.counter.saturating_add(1u64) }
+}
+
+/// Increments `d.counter` in place (saturating at `u64.MAX`).
+@inline
+pub fn Dot.apply_inc(mut d: Dot) {
+    d.counter = d.counter.saturating_add(1u64)
+}
+
+/// Causal partial order between two dots: comparable only when they share the same actor.
+@inline
+pub fn Dot.partial_cmp(a: Dot, b: Dot) -> ClockOrder {
+    if a.actor != b.actor {
+        ClockOrder.Concurrent
+    } else if a.counter < b.counter {
+        ClockOrder.Less
+    } else if a.counter > b.counter {
+        ClockOrder.Greater
+    } else {
+        ClockOrder.Equal
+    }
+}
+
+/// Half-open missing counter range `[start, end)` reported by op source-order validation.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct DotRange {
+    pub actor: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Vector clock tracking causal history across actors.
+///
+/// Invariants:
+/// - `dots` is strictly sorted ascending by `actor`.
+/// - Every stored dot has `counter > 0` (missing actors have implicit counter `0`).
+@derive(std.Eq, std.Hash, std.Default)
+pub struct VClock {
+    priv dots: Vec<Dot>,
+}
+
+impl std.Show for VClock {
+    fn show(c: Self, mut s: str) {
+        s.push("<")
+        let ds: [Dot] = c.dots.view_of()
+        for i in 0..ds.len {
+            if i > 0u64 {
+                s.push(", ")
+            }
+            std.text.push_u64(mut s, ds[i].actor)
+            s.push(":")
+            std.text.push_u64(mut s, ds[i].counter)
+        }
+        s.push(">")
+    }
+}
+
+/// Binary search for `actor` in a strictly actor-sorted `Vec<Dot>`.
+/// Returns `(true, idx)` if found, or `(false, insert_pos)` if absent.
+@inline
+priv fn vclock_find(dots: [Dot], actor: u64) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = dots.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let a: u64 = dots[mid].actor
+        if a < actor {
+            lo = mid + 1u64
+        } else if a > actor {
+            hi = mid
+        } else {
+            return (true, mid)
+        }
+    }
+    (false, lo)
+}
+
+/// Returns an empty vector clock.
+pub fn VClock.new() -> VClock {
+    VClock { dots: Vec.new<Dot>() }
+}
+
+/// Returns a vector clock containing a single dot (empty if `d.counter == 0`).
+pub fn VClock.from_dot(d: Dot) -> VClock {
+    let c: VClock = VClock.new()
+    c.apply(d)
+    c
+}
+
+/// Builds a vector clock by applying every dot in `ds`.
+pub fn VClock.from_dots(ds: [Dot]) -> VClock {
+    let c: VClock = VClock.new()
+    for i in 0..ds.len {
+        c.apply(ds[i])
+    }
+    c
+}
+
+/// Internal constructor used by `codec` after validating sorted positive dots.
+priv fn vclock_from_sorted(move dots: Vec<Dot>) -> VClock {
+    VClock { dots: move dots }
+}
+
+/// Number of active (non-zero) actors recorded in this clock.
+@inline
+pub fn VClock.len(c: VClock) -> u64 {
+    c.dots.len()
+}
+
+/// True iff no actor has a non-zero counter.
+@inline
+pub fn VClock.is_empty(c: VClock) -> bool {
+    c.dots.is_empty()
+}
+
+/// Borrows the canonical sorted slice of active dots without copying.
+@inline
+pub fn VClock.dots(c: VClock) -> [Dot] {
+    c.dots.view_of()
+}
+
+/// Returns an owned copy of the active dots sorted by `actor`.
+pub fn VClock.dots_cloned(c: VClock) -> Vec<Dot> {
+    c.dots.clone()
+}
+
+/// Returns the counter for `actor` (`0` when absent) in O(log n).
+@inline
+pub fn VClock.get(c: VClock, actor: u64) -> u64 {
+    let ds: [Dot] = c.dots.view_of()
+    let (found, idx): (bool, u64) = vclock_find(ds, actor)
+    if found { ds[idx].counter } else { 0u64 }
+}
+
+/// Returns the current `Dot` for `actor`.
+@inline
+pub fn VClock.dot(c: VClock, actor: u64) -> Dot {
+    Dot.new(actor, c.get(actor))
+}
+
+/// Generates the next `Dot` for `actor` without mutating `c` (CmRDT style).
+@inline
+pub fn VClock.inc(c: VClock, actor: u64) -> Dot {
+    Dot.new(actor, c.get(actor).saturating_add(1u64))
+}
+
+/// Increments `actor`'s counter in place and returns the newly witnessed `Dot`.
+pub fn VClock.inc_mut(mut c: VClock, actor: u64) -> Dot {
+    let d: Dot = c.inc(actor)
+    c.apply(d)
+    d
+}
+
+/// Validates that applying `d` does not skip any counter from `d.actor` (source order).
+pub fn VClock.validate_op(c: VClock, d: Dot) fails { DotRange } {
+    let cur: u64 = c.get(d.actor)
+    if cur < std.u64.MAX {
+        let next: u64 = cur + 1u64
+        if d.counter > next {
+            fail DotRange { actor: d.actor, start: next, end: d.counter }
+        }
+    }
+}
+
+/// Validates a state-based merge (always valid for `VClock`).
+pub fn VClock.validate_merge(_c: VClock, _other: VClock) -> bool {
+    true
+}
+
+/// Inserts a `Copy` `Dot` at `idx <= v.len()` in place without failing.
+@inline
+priv fn vec_insert_dot(mut v: Vec<Dot>, idx: u64, d: Dot) {
+    let n: u64 = v.len()
+    v.push(d)
+    if idx < n {
+        v.copy_within(idx + 1u64, idx, n - idx)
+        v[idx] = d
+    }
+}
+
+/// Monotonically applies `d` to `c` (no-op if `d.counter <= c.get(d.actor)`).
+pub fn VClock.apply(mut c: VClock, d: Dot) {
+    if d.counter == 0u64 {
+        return
+    }
+    let (found, idx): (bool, u64) = vclock_find(c.dots.view_of(), d.actor)
+    if found {
+        if c.dots[idx].counter < d.counter {
+            c.dots[idx] = d
+        }
+    } else {
+        vec_insert_dot(mut c.dots, idx, d)
+    }
+}
+
+/// Single-pass O(n + m) join-semilattice merge taking the pointwise maximum counter per actor.
+pub fn VClock.merge(mut c: VClock, other: VClock) {
+    let bn: u64 = other.dots.len()
+    if bn == 0u64 {
+        return
+    }
+    let an: u64 = c.dots.len()
+    if an == 0u64 {
+        c.dots = other.dots.clone()
+        return
+    }
+    let out: Vec<Dot> = Vec.with_capacity<Dot>(an + bn)
+    let a: [Dot] = c.dots.view_of()
+    let b: [Dot] = other.dots.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = a[i]
+        let db: Dot = b[j]
+        if da.actor < db.actor {
+            out.push(da)
+            i += 1u64
+        } else if db.actor < da.actor {
+            out.push(db)
+            j += 1u64
+        } else {
+            let max_c: u64 = if da.counter >= db.counter { da.counter } else { db.counter }
+            out.push(Dot { actor: da.actor, counter: max_c })
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < an {
+        out.push(a[i])
+        i += 1u64
+    }
+    while j < bn {
+        out.push(b[j])
+        j += 1u64
+    }
+    c.dots = move out
+}
+
+/// Single-pass O(n + m) causal partial order comparison.
+pub fn VClock.partial_cmp(a: VClock, b: VClock) -> ClockOrder {
+    let xs: [Dot] = a.dots.view_of()
+    let ys: [Dot] = b.dots.view_of()
+    let an: u64 = xs.len
+    let bn: u64 = ys.len
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let has_less: bool = false
+    let has_greater: bool = false
+    while i < an && j < bn {
+        let da: Dot = xs[i]
+        let db: Dot = ys[j]
+        if da.actor < db.actor {
+            has_greater = true
+            i += 1u64
+        } else if db.actor < da.actor {
+            has_less = true
+            j += 1u64
+        } else {
+            if da.counter < db.counter {
+                has_less = true
+            } else if da.counter > db.counter {
+                has_greater = true
+            }
+            i += 1u64
+            j += 1u64
+        }
+        if has_less && has_greater {
+            return ClockOrder.Concurrent
+        }
+    }
+    if i < an {
+        has_greater = true
+    }
+    if j < bn {
+        has_less = true
+    }
+    if has_less && has_greater {
+        ClockOrder.Concurrent
+    } else if has_greater {
+        ClockOrder.Greater
+    } else if has_less {
+        ClockOrder.Less
+    } else {
+        ClockOrder.Equal
+    }
+}
+
+/// True iff `a` strictly causally dominates `b` (`a > b`).
+@inline
+pub fn VClock.dominates(a: VClock, b: VClock) -> bool {
+    a.partial_cmp(b) is ClockOrder.Greater
+}
+
+/// True iff `a` causally descends from `b` (`a >= b`, i.e., `Greater` or `Equal`).
+@inline
+pub fn VClock.descends(a: VClock, b: VClock) -> bool {
+    a.partial_cmp(b) is ClockOrder.Greater | ClockOrder.Equal
+}
+
+/// True iff `a` and `b` have diverged (neither causally descends from the other).
+@inline
+pub fn VClock.is_concurrent(a: VClock, b: VClock) -> bool {
+    a.partial_cmp(b) is ClockOrder.Concurrent
+}
+
+/// Canonical total lexicographic ordering over active dots (for deterministic keys/sorting;
+/// NOT causal order — use `partial_cmp`/`dominates`/`descends` for causality).
+pub fn VClock.lex_cmp(a: VClock, b: VClock) -> std.Ordering {
+    std.Ord.cmp(a.dots, b.dots)
+}
+
+/// Single-pass O(n + m) reset-remove: forgets any actor in `c` whose counter is `<= other.get(actor)`.
+pub fn VClock.reset_remove(mut c: VClock, other: VClock) {
+    let an: u64 = c.dots.len()
+    let bn: u64 = other.dots.len()
+    if an == 0u64 || bn == 0u64 {
+        return
+    }
+    let out: Vec<Dot> = Vec.with_capacity<Dot>(an)
+    let a: [Dot] = c.dots.view_of()
+    let b: [Dot] = other.dots.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = a[i]
+        let db: Dot = b[j]
+        if da.actor < db.actor {
+            out.push(da)
+            i += 1u64
+        } else if db.actor < da.actor {
+            j += 1u64
+        } else {
+            if da.counter > db.counter {
+                out.push(da)
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    while i < an {
+        out.push(a[i])
+        i += 1u64
+    }
+    c.dots = move out
+}
+
+/// Returns a new clock containing only dots in `c` that strictly exceed `base`.
+pub fn VClock.clone_without(c: VClock, base: VClock) -> VClock {
+    let out: VClock = c.clone()
+    out.reset_remove(base)
+    out
+}
+
+/// Single-pass O(n + m) exact intersection: keeps dots with identical `(actor, counter)` in both clocks.
+pub fn VClock.intersection(a: VClock, b: VClock) -> VClock {
+    let xs: [Dot] = a.dots.view_of()
+    let ys: [Dot] = b.dots.view_of()
+    let an: u64 = xs.len
+    let bn: u64 = ys.len
+    let cap: u64 = if an < bn { an } else { bn }
+    let out: Vec<Dot> = Vec.with_capacity<Dot>(cap)
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = xs[i]
+        let db: Dot = ys[j]
+        if da.actor < db.actor {
+            i += 1u64
+        } else if db.actor < da.actor {
+            j += 1u64
+        } else {
+            if da.counter == db.counter {
+                out.push(da)
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    VClock { dots: move out }
+}
+
+/// Single-pass O(n + m) greatest lower bound (meet): keeps the pointwise minimum counter per actor.
+pub fn VClock.glb(mut c: VClock, other: VClock) {
+    let an: u64 = c.dots.len()
+    let bn: u64 = other.dots.len()
+    if an == 0u64 || bn == 0u64 {
+        c.dots.clear()
+        return
+    }
+    let cap: u64 = if an < bn { an } else { bn }
+    let out: Vec<Dot> = Vec.with_capacity<Dot>(cap)
+    let a: [Dot] = c.dots.view_of()
+    let b: [Dot] = other.dots.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = a[i]
+        let db: Dot = b[j]
+        if da.actor < db.actor {
+            i += 1u64
+        } else if db.actor < da.actor {
+            j += 1u64
+        } else {
+            let min_c: u64 = if da.counter <= db.counter { da.counter } else { db.counter }
+            if min_c > 0u64 {
+                out.push(Dot { actor: da.actor, counter: min_c })
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    c.dots = move out
+}
+
+/// Internal wrapper providing canonical total `std.Ord` on `VClock` for `BTreeMap` keys
+/// without exposing misleading `<`/`>` operators directly on `VClock`.
+@derive(std.Eq, std.Show)
+priv struct ClockKey {
+    clock: VClock,
+}
+
+impl std.Ord for ClockKey {
+    @inline
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        VClock.lex_cmp(a.clock, b.clock)
+    }
+    @inline
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+/// Causal context returned alongside reads so clients can derive `AddCtx` or `RmCtx`.
+@derive(std.Eq, std.Show)
+pub struct ReadCtx<V> {
+    pub add_clock: VClock,
+    pub rm_clock: VClock,
+    pub val: V,
+}
+
+/// Causal context witnessing an additive mutation (`actor` incremented once).
+@derive(std.Eq, std.Show)
+pub struct AddCtx {
+    pub clock: VClock,
+    pub dot: Dot,
+}
+
+/// Causal context witnessing a removal mutation.
+@derive(std.Eq, std.Show)
+pub struct RmCtx {
+    pub clock: VClock,
+}
+
+/// Derives an `AddCtx` for `actor` from a `ReadCtx`, advancing `add_clock` by one dot.
+pub fn ReadCtx.derive_add_ctx<V>(ctx: ReadCtx<V>, actor: u64) -> AddCtx {
+    let clock: VClock = ctx.add_clock.clone()
+    let dot: Dot = clock.inc_mut(actor)
+    AddCtx { clock, dot }
+}
+
+/// Derives a `RmCtx` from a `ReadCtx`.
+pub fn ReadCtx.derive_rm_ctx<V>(ctx: ReadCtx<V>) -> RmCtx {
+    RmCtx { clock: ctx.rm_clock.clone() }
+}
+
+/// Splits a `ReadCtx<V>` into its payload `V` and an empty `ReadCtx<()>`.
+pub fn ReadCtx.split<V>(move ctx: ReadCtx<V>) -> (V, ReadCtx<()>) {
+    let ReadCtx { add_clock, rm_clock, val } = move ctx
+    (move val, ReadCtx { add_clock, rm_clock, val: () })
+}
+
+/// Causal context combining compact contiguous dot ranges (`VClock`) with an out-of-order
+/// `dot_cloud` and automatic compaction into unique canonical form.
+@derive(std.Eq, std.Hash, std.Show, std.Default)
+pub struct DotContext {
+    priv clock: VClock,
+    priv cloud: Vec<Dot>,
+}
+
+/// Returns an empty `DotContext`.
+pub fn DotContext.new() -> DotContext {
+    DotContext { clock: VClock.new(), cloud: Vec.new<Dot>() }
+}
+
+/// Wraps a `VClock` as a `DotContext` with an empty dot cloud.
+pub fn DotContext.from_vclock(move vc: VClock) -> DotContext {
+    DotContext { clock: move vc, cloud: Vec.new<Dot>() }
+}
+
+/// Internal constructor used by `codec` after canonical validation.
+priv fn dot_context_from_parts(move clock: VClock, move cloud: Vec<Dot>) -> DotContext {
+    let ctx: DotContext = DotContext { clock: move clock, cloud: move cloud }
+    ctx.compact()
+    ctx
+}
+
+/// Borrows the compact contiguous `VClock` portion of this context.
+@inline
+pub fn DotContext.clock(ctx: DotContext) -> view VClock {
+    ctx.clock
+}
+
+/// Borrows the sorted out-of-order dot cloud.
+@inline
+pub fn DotContext.cloud(ctx: DotContext) -> [Dot] {
+    ctx.cloud.view_of()
+}
+
+/// True iff neither the contiguous clock nor the dot cloud holds any dot.
+@inline
+pub fn DotContext.is_empty(ctx: DotContext) -> bool {
+    ctx.clock.is_empty() && ctx.cloud.is_empty()
+}
+
+/// True iff `d` is witnessed by either the contiguous clock (`1..=clock[a]`) or the dot cloud.
+pub fn DotContext.contains(ctx: DotContext, d: Dot) -> bool {
+    if d.counter == 0u64 {
+        return false
+    }
+    if d.counter <= ctx.clock.get(d.actor) {
+        return true
+    }
+    let res: Result<u64, NotFound> = try ctx.cloud.binary_search(d)
+    res.is_ok()
+}
+
+/// Generates and records the next contiguous dot for `actor`, compacting any contiguous cloud run.
+pub fn DotContext.next_dot(mut ctx: DotContext, actor: u64) -> Dot {
+    let d: Dot = ctx.clock.inc_mut(actor)
+    if !ctx.cloud.is_empty() {
+        ctx.compact()
+    }
+    d
+}
+
+/// Inserts an arbitrary (possibly out-of-order) dot and automatically compacts contiguous runs.
+pub fn DotContext.insert(mut ctx: DotContext, d: Dot) {
+    if d.counter == 0u64 {
+        return
+    }
+    let cur: u64 = ctx.clock.get(d.actor)
+    if d.counter <= cur {
+        return
+    }
+    if cur < std.u64.MAX && d.counter == cur + 1u64 {
+        ctx.clock.apply(d)
+        if !ctx.cloud.is_empty() {
+            ctx.compact()
+        }
+        return
+    }
+    // Insert into sorted cloud if absent.
+    let ds: [Dot] = ctx.cloud.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = ds.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match std.Ord.cmp(ds[mid], d) {
+            std.Ordering.Less => lo = mid + 1u64,
+            std.Ordering.Greater => hi = mid,
+            std.Ordering.Equal => return,
+        }
+    }
+    vec_insert_dot(mut ctx.cloud, lo, d)
+}
+
+/// Absorbs all contiguous dots from `cloud` into `clock` and drops subsumed dots in one pass.
+pub fn DotContext.compact(mut ctx: DotContext) {
+    let n: u64 = ctx.cloud.len()
+    if n == 0u64 {
+        return
+    }
+    let kept: Vec<Dot> = Vec.with_capacity<Dot>(n)
+    let ds: [Dot] = ctx.cloud.view_of()
+    for i in 0..n {
+        let d: Dot = ds[i]
+        if d.counter == 0u64 {
+            // Skip zero counters
+        } else {
+            let cur: u64 = ctx.clock.get(d.actor)
+            if d.counter <= cur {
+                // Already subsumed by contiguous prefix
+            } else if cur < std.u64.MAX && d.counter == cur + 1u64 {
+                ctx.clock.apply(d)
+            } else {
+                kept.push(d)
+            }
+        }
+    }
+    ctx.cloud = move kept
+}
+
+/// Join-semilattice merge of two `DotContext`s: merges clocks, unions clouds, and compacts.
+pub fn DotContext.merge(mut ctx: DotContext, other: DotContext) {
+    ctx.clock.merge(other.clock)
+    let an: u64 = ctx.cloud.len()
+    let bn: u64 = other.cloud.len()
+    if an == 0u64 && bn == 0u64 {
+        return
+    }
+    let merged: Vec<Dot> = Vec.with_capacity<Dot>(an + bn)
+    let a: [Dot] = ctx.cloud.view_of()
+    let b: [Dot] = other.cloud.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        match std.Ord.cmp(a[i], b[j]) {
+            std.Ordering.Less => {
+                merged.push(a[i])
+                i += 1u64
+            }
+            std.Ordering.Greater => {
+                merged.push(b[j])
+                j += 1u64
+            }
+            std.Ordering.Equal => {
+                merged.push(a[i])
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+    while i < an {
+        merged.push(a[i])
+        i += 1u64
+    }
+    while j < bn {
+        merged.push(b[j])
+        j += 1u64
+    }
+    ctx.cloud = move merged
+    ctx.compact()
+}

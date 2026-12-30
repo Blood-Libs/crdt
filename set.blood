@@ -1,0 +1,629 @@
+/// Set CRDTs: `GSet<T>` (Grow-only Set), `TwoPSet<T>` (Two-Phase Set with tombstones),
+/// and `Orswot<T>` (Observed-Remove Set Without Tombstones — Riak / `rust-crdt` semantics
+/// with add-wins bias, deferred out-of-order removals, and O((N+M) log(N+M)) merge & validation).
+///
+/// All set structures use `std.BTreeSet` / `std.BTreeMap` internally for deterministic
+/// canonical iteration order, O(log N) operations, and zero HashDoS surface under `caps: []`.
+namespace crdt
+
+// ---------------------------------------------------------------------------
+// GSet<T> — Grow-only Set
+// ---------------------------------------------------------------------------
+
+/// Grow-only Set CRDT: elements can only be added, and merge computes set union.
+pub struct GSet<T> {
+    priv items: std.BTreeSet<T>,
+}
+
+impl<T> std.Default for GSet<T> {
+    fn default() -> Self {
+        GSet { items: std.BTreeSet.new<T>() }
+    }
+}
+
+impl<T: std.Eq> std.Eq for GSet<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.items == b.items
+    }
+}
+
+impl<T: std.Show> std.Show for GSet<T> {
+    fn show(s: Self, mut out: str) {
+        out.push("GSet(")
+        std.Show.show(s.items, mut out)
+        out.push(")")
+    }
+}
+
+/// Returns an empty `GSet<T>`.
+pub fn GSet.new<T>() -> GSet<T> {
+    GSet { items: std.BTreeSet.new<T>() }
+}
+
+/// Inserts `elem` into `s`, returning `true` if newly added.
+@inline
+pub fn GSet.insert<T: std.Ord>(mut s: GSet<T>, move elem: T) -> bool {
+    s.items.insert(move elem)
+}
+
+/// True iff `elem` is a member of `s`.
+@inline
+pub fn GSet.contains<T: std.Ord>(s: GSet<T>, elem: T) -> bool {
+    s.items.contains(elem)
+}
+
+/// Number of distinct elements in `s`.
+@inline
+pub fn GSet.len<T>(s: GSet<T>) -> u64 {
+    s.items.len()
+}
+
+/// True iff `s` contains no elements.
+@inline
+pub fn GSet.is_empty<T>(s: GSet<T>) -> bool {
+    s.items.is_empty()
+}
+
+/// Returns all elements in canonical ascending `std.Ord` order.
+pub fn GSet.read<T: std.Clone>(s: GSet<T>) -> Vec<T> {
+    s.items.to_vec_cloned()
+}
+
+/// Visits every element in ascending `std.Ord` order without cloning.
+pub fn GSet.for_each<T>(s: GSet<T>, f: |T| -> () fails E) fails E {
+    s.items.for_each(f)?
+}
+
+/// Join-semilattice merge computing set union `s ∪ other`.
+pub fn GSet.merge<T: std.Ord + std.Clone>(mut s: GSet<T>, other: GSet<T>) {
+    other.items.for_each { elem =>
+        let _ = s.items.insert(elem.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TwoPSet<T> — Two-Phase Set (add set + tombstone remove set)
+// ---------------------------------------------------------------------------
+
+/// Two-Phase Set CRDT: elements can be added and removed, and once tombstoned
+/// an element can never be re-added.
+pub struct TwoPSet<T> {
+    priv adds: std.BTreeSet<T>,
+    priv removes: std.BTreeSet<T>,
+}
+
+impl<T> std.Default for TwoPSet<T> {
+    fn default() -> Self {
+        TwoPSet { adds: std.BTreeSet.new<T>(), removes: std.BTreeSet.new<T>() }
+    }
+}
+
+impl<T: std.Eq> std.Eq for TwoPSet<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.adds == b.adds && a.removes == b.removes
+    }
+}
+
+impl<T: std.Show> std.Show for TwoPSet<T> {
+    fn show(s: Self, mut out: str) {
+        out.push("TwoPSet(adds: ")
+        std.Show.show(s.adds, mut out)
+        out.push(", removes: ")
+        std.Show.show(s.removes, mut out)
+        out.push(")")
+    }
+}
+
+/// Returns an empty `TwoPSet<T>`.
+pub fn TwoPSet.new<T>() -> TwoPSet<T> {
+    TwoPSet { adds: std.BTreeSet.new<T>(), removes: std.BTreeSet.new<T>() }
+}
+
+/// Adds `elem` to the add-set. Returns `true` iff `elem` is live (not tombstoned).
+pub fn TwoPSet.insert<T: std.Ord>(mut s: TwoPSet<T>, move elem: T) -> bool {
+    let tombstoned: bool = s.removes.contains(elem)
+    let _ = s.adds.insert(move elem)
+    !tombstoned
+}
+
+/// Records `elem` in the tombstone set. Returns `true` iff `elem` was previously live.
+pub fn TwoPSet.remove<T: std.Ord>(mut s: TwoPSet<T>, move elem: T) -> bool {
+    let was_live: bool = s.adds.contains(elem) && !s.removes.contains(elem)
+    let _ = s.removes.insert(move elem)
+    was_live
+}
+
+/// True iff `elem` has been added and never removed.
+@inline
+pub fn TwoPSet.contains<T: std.Ord>(s: TwoPSet<T>, elem: T) -> bool {
+    s.adds.contains(elem) && !s.removes.contains(elem)
+}
+
+/// Number of tombstoned elements.
+@inline
+pub fn TwoPSet.tombstone_count<T>(s: TwoPSet<T>) -> u64 {
+    s.removes.len()
+}
+
+/// Number of currently live elements (`adds \ removes`).
+pub fn TwoPSet.len<T: std.Ord>(s: TwoPSet<T>) -> u64 {
+    let count: u64 = 0u64
+    s.adds.for_each { elem =>
+        if !s.removes.contains(elem) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// True iff no live elements remain.
+pub fn TwoPSet.is_empty<T: std.Ord>(s: TwoPSet<T>) -> bool {
+    s.len() == 0u64
+}
+
+/// Returns all live elements (`adds \ removes`) in canonical ascending `std.Ord` order.
+pub fn TwoPSet.read<T: std.Ord + std.Clone>(s: TwoPSet<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.new<T>()
+    s.adds.for_each { elem =>
+        if !s.removes.contains(elem) {
+            out.push(elem.clone())
+        }
+    }
+    out
+}
+
+/// Join-semilattice merge: unions both the add-set and the tombstone set.
+pub fn TwoPSet.merge<T: std.Ord + std.Clone>(mut s: TwoPSet<T>, other: TwoPSet<T>) {
+    other.adds.for_each { elem =>
+        let _ = s.adds.insert(elem.clone())
+    }
+    other.removes.for_each { elem =>
+        let _ = s.removes.insert(elem.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Orswot<T> — Observed-Remove Set Without Tombstones (Riak / rust-crdt)
+// ---------------------------------------------------------------------------
+
+/// Replicable operation on an `Orswot<T>` (CmRDT).
+@derive(std.Eq, std.Show)
+pub enum OrswotOp<T> {
+    Add { dot: Dot, members: Vec<T> },
+    Rm { clock: VClock, members: Vec<T> },
+}
+
+/// Validation failure when two different elements were inserted under the exact same `Dot`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum OrswotValidation {
+    DoubleSpentDot { dot: Dot },
+}
+
+/// Internal tracking of up to two distinct members per dot for O((N+M) log(N+M)) `validate_merge`.
+@derive(Copy)
+priv struct DotOwner<T> {
+    first: T,
+    second: Option<T>,
+}
+
+/// Add-wins Observed-Remove Set Without Tombstones (`Orswot<T>`).
+///
+/// Tracks per-element causal clocks alongside an aggregate set `clock` and a map of
+/// `deferred` removals received ahead of their corresponding adds.
+pub struct Orswot<T> {
+    priv clock: VClock,
+    priv entries: std.BTreeMap<T, VClock>,
+    priv deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>>,
+}
+
+impl<T> std.Default for Orswot<T> {
+    fn default() -> Self {
+        Orswot {
+            clock: VClock.new(),
+            entries: std.BTreeMap.new<T, VClock>(),
+            deferred: std.BTreeMap.new<ClockKey, std.BTreeSet<T>>(),
+        }
+    }
+}
+
+impl<T: std.Eq> std.Eq for Orswot<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.clock == b.clock && a.entries == b.entries && a.deferred == b.deferred
+    }
+}
+
+impl<T: std.Show> std.Show for Orswot<T> {
+    fn show(s: Self, mut out: str) {
+        out.push("Orswot(clock: ")
+        std.Show.show(s.clock, mut out)
+        out.push(", entries: ")
+        std.Show.show(s.entries, mut out)
+        out.push(", deferred: ")
+        std.Show.show(s.deferred, mut out)
+        out.push(")")
+    }
+}
+
+/// Constructs an empty `Orswot<T>`.
+pub fn Orswot.new<T>() -> Orswot<T> {
+    Orswot {
+        clock: VClock.new(),
+        entries: std.BTreeMap.new<T, VClock>(),
+        deferred: std.BTreeMap.new<ClockKey, std.BTreeSet<T>>(),
+    }
+}
+
+/// Internal constructor used by `codec`.
+priv fn orswot_from_parts<T>(
+    move clock: VClock,
+    move entries: std.BTreeMap<T, VClock>,
+    move deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>>,
+) -> Orswot<T> {
+    Orswot { clock: move clock, entries: move entries, deferred: move deferred }
+}
+
+/// Returns a snapshot of the aggregate causal clock of `s`.
+@inline
+pub fn Orswot.clock<T>(s: Orswot<T>) -> VClock {
+    s.clock.clone()
+}
+
+/// Borrows the aggregate causal clock of `s`.
+@inline
+pub fn Orswot.clock_view<T>(s: Orswot<T>) -> view VClock {
+    s.clock
+}
+
+/// Number of currently live members.
+@inline
+pub fn Orswot.len<T>(s: Orswot<T>) -> u64 {
+    s.entries.len()
+}
+
+/// True iff the set currently has no live members.
+@inline
+pub fn Orswot.is_empty<T>(s: Orswot<T>) -> bool {
+    s.entries.is_empty()
+}
+
+/// Number of deferred removal groups waiting for causal catch-up.
+@inline
+pub fn Orswot.deferred_len<T>(s: Orswot<T>) -> u64 {
+    s.deferred.len()
+}
+
+/// Internal access for `codec` encoding of entries.
+priv fn orswot_for_each_entry<T>(s: Orswot<T>, f: |T, VClock| -> ()) {
+    s.entries.for_each(f)
+}
+
+/// Internal access for `codec` encoding of deferred removals.
+priv fn orswot_for_each_deferred<T>(s: Orswot<T>, f: |VClock, std.BTreeSet<T>| -> ()) {
+    s.deferred.for_each { ck, members =>
+        f(ck.clock, members)
+    }
+}
+
+/// True iff `elem` is currently present in `s`.
+@inline
+pub fn Orswot.contains<T: std.Ord>(s: Orswot<T>, elem: T) -> bool {
+    s.entries.contains(elem)
+}
+
+/// Checks membership of `elem` and returns its exact `ReadCtx<bool>` (`rm_clock` holds only
+/// `elem`'s own witnessing dots so removing `elem` does not affect unrelated members).
+pub fn Orswot.contains_ctx<T: std.Ord>(s: Orswot<T>, elem: T) -> ReadCtx<bool> {
+    match s.entries.get_cloned(elem) {
+        .Some(mc) => ReadCtx { add_clock: s.clock.clone(), rm_clock: move mc, val: true },
+        .None => ReadCtx { add_clock: s.clock.clone(), rm_clock: VClock.new(), val: false },
+    }
+}
+
+/// Returns all live elements in canonical ascending `std.Ord` order.
+pub fn Orswot.read<T: std.Clone>(s: Orswot<T>) -> Vec<T> {
+    s.entries.keys_cloned()
+}
+
+/// Returns all live elements together with the set's causal `ReadCtx`.
+pub fn Orswot.read_with_ctx<T: std.Clone>(s: Orswot<T>) -> ReadCtx<Vec<T>> {
+    ReadCtx {
+        add_clock: s.clock.clone(),
+        rm_clock: s.clock.clone(),
+        val: s.entries.keys_cloned(),
+    }
+}
+
+/// Returns the causal `ReadCtx<()>` for deriving `AddCtx` or `RmCtx`.
+pub fn Orswot.read_ctx<T>(s: Orswot<T>) -> ReadCtx<()> {
+    ReadCtx {
+        add_clock: s.clock.clone(),
+        rm_clock: s.clock.clone(),
+        val: (),
+    }
+}
+
+/// Pure op generator: creates an `Add` op for a single element.
+pub fn Orswot.add_op<T>(_s: Orswot<T>, move elem: T, ctx: AddCtx) -> OrswotOp<T> {
+    let members: Vec<T> = Vec.with_capacity<T>(1u64)
+    members.push(move elem)
+    OrswotOp.Add { dot: ctx.dot, members: move members }
+}
+
+/// Pure op generator: creates an `Add` op for multiple elements under one witnessing dot.
+pub fn Orswot.add_all_op<T>(_s: Orswot<T>, move elems: Vec<T>, ctx: AddCtx) -> OrswotOp<T> {
+    OrswotOp.Add { dot: ctx.dot, members: move elems }
+}
+
+/// Pure op generator: creates an `Rm` op for a single element.
+pub fn Orswot.rm_op<T>(_s: Orswot<T>, move elem: T, ctx: RmCtx) -> OrswotOp<T> {
+    let members: Vec<T> = Vec.with_capacity<T>(1u64)
+    members.push(move elem)
+    OrswotOp.Rm { clock: ctx.clock.clone(), members: move members }
+}
+
+/// Pure op generator: creates an `Rm` op for multiple elements.
+pub fn Orswot.rm_all_op<T>(_s: Orswot<T>, move elems: Vec<T>, ctx: RmCtx) -> OrswotOp<T> {
+    OrswotOp.Rm { clock: ctx.clock.clone(), members: move elems }
+}
+
+/// Validates source-order delivery of `op` against `s.clock`.
+pub fn Orswot.validate_op<T>(s: Orswot<T>, op: OrswotOp<T>) fails { DotRange } {
+    match op {
+        OrswotOp.Add { dot, .. } => s.clock.validate_op(dot)?,
+        OrswotOp.Rm { .. } => (),
+    }
+}
+
+/// Helper: records `members` into `s.deferred` under `clock`, unioning if `clock` already exists.
+priv fn orswot_defer_set<T: std.Ord + std.Clone>(
+    mut s: Orswot<T>,
+    clock: VClock,
+    members: std.BTreeSet<T>,
+) {
+    if members.is_empty() {
+        return
+    }
+    let ck: ClockKey = ClockKey { clock: clock.clone() }
+    match s.deferred.remove(ck.clone()) {
+        .Some(existing) => {
+            members.for_each { m =>
+                let _ = existing.insert(m.clone())
+            }
+            s.deferred.insert(move ck, move existing)
+        }
+        .None => {
+            s.deferred.insert(move ck, members.clone())
+        }
+    }
+}
+
+/// Helper: applies a removal of `members` witnessed by `clock`, deferring when `clock` is ahead
+/// of or concurrent with `s.clock`.
+priv fn orswot_apply_rm_set<T: std.Ord + std.Clone>(
+    mut s: Orswot<T>,
+    members: std.BTreeSet<T>,
+    clock: VClock,
+) {
+    members.for_each { member =>
+        if s.entries.get_cloned(member) is .Some(mc) {
+            mc.reset_remove(clock)
+            if mc.is_empty() {
+                let _ = s.entries.remove(member)
+            } else {
+                s.entries.insert(member.clone(), move mc)
+            }
+        }
+    }
+    let ord: ClockOrder = clock.partial_cmp(s.clock)
+    if ord is ClockOrder.Concurrent | ClockOrder.Greater {
+        orswot_defer_set<T>(mut s, clock, members)
+    }
+}
+
+/// Re-applies all deferred removals after `s.clock` advances, pruning any now subsumed.
+priv fn orswot_apply_deferred<T: std.Ord + std.Clone>(mut s: Orswot<T>) {
+    if s.deferred.is_empty() {
+        return
+    }
+    let next_deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>> = std.BTreeMap.new<ClockKey, std.BTreeSet<T>>()
+    s.deferred.for_each { ck, members =>
+        members.for_each { member =>
+            if s.entries.get_cloned(member) is .Some(mc) {
+                mc.reset_remove(ck.clock)
+                if mc.is_empty() {
+                    let _ = s.entries.remove(member)
+                } else {
+                    s.entries.insert(member.clone(), move mc)
+                }
+            }
+        }
+        let ord: ClockOrder = ck.clock.partial_cmp(s.clock)
+        if ord is ClockOrder.Concurrent | ClockOrder.Greater {
+            if !members.is_empty() {
+                next_deferred.insert(ck.clone(), members.clone())
+            }
+        }
+    }
+    s.deferred = move next_deferred
+}
+
+/// Applies an `OrswotOp<T>` idempotently (updating `clock`, `entries`, and `deferred`).
+pub fn Orswot.apply<T: std.Ord + std.Clone>(mut s: Orswot<T>, move op: OrswotOp<T>) {
+    match move op {
+        OrswotOp.Add { dot, members } => {
+            if dot.counter == 0u64 || s.clock.get(dot.actor) >= dot.counter {
+                return
+            }
+            for member in move members {
+                match s.entries.remove(member.clone()) {
+                    .Some(mc) => {
+                        mc.apply(dot)
+                        s.entries.insert(move member, move mc)
+                    }
+                    .None => {
+                        s.entries.insert(move member, VClock.from_dot(dot))
+                    }
+                }
+            }
+            s.clock.apply(dot)
+            orswot_apply_deferred<T>(mut s)
+        }
+        OrswotOp.Rm { clock, members } => {
+            let mset: std.BTreeSet<T> = std.BTreeSet.new<T>()
+            for m in move members {
+                let _ = mset.insert(move m)
+            }
+            orswot_apply_rm_set<T>(mut s, mset, clock)
+        }
+    }
+}
+
+/// Adds `elem` in place using an explicit causal `AddCtx`.
+pub fn Orswot.add<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, ctx: AddCtx) {
+    let op: OrswotOp<T> = s.add_op(move elem, ctx)
+    s.apply(move op)
+}
+
+/// Removes `elem` in place using an explicit causal `RmCtx`.
+pub fn Orswot.rm<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, ctx: RmCtx) {
+    let op: OrswotOp<T> = s.rm_op(move elem, ctx)
+    s.apply(move op)
+}
+
+/// Ergonomic insert: derives a fresh `AddCtx` for `actor` and adds `elem`.
+pub fn Orswot.insert<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, actor: u64) {
+    let ctx: AddCtx = s.read_ctx().derive_add_ctx(actor)
+    s.add(move elem, ctx)
+}
+
+/// Ergonomic remove: derives an exact `RmCtx` from `contains_ctx(elem)` and removes `elem`.
+pub fn Orswot.remove<T: std.Ord + std.Clone + std.Storable>(mut s: Orswot<T>, elem: T) {
+    let ctx: RmCtx = s.contains_ctx(elem).derive_rm_ctx()
+    let copy: T = elem.clone()
+    s.rm(move copy, ctx)
+}
+
+/// O((N + M) log(N + M)) symmetric validation ensuring no `Dot` was double-spent across
+/// two distinct elements in `s` and `other`.
+pub fn Orswot.validate_merge<T: std.Ord + std.Eq + std.Clone>(
+    s: Orswot<T>,
+    other: Orswot<T>,
+) fails { OrswotValidation } {
+    let seen: std.BTreeMap<Dot, DotOwner<T>> = std.BTreeMap.new<Dot, DotOwner<T>>()
+    s.entries.for_each { member, vc =>
+        let ds: [Dot] = vc.dots()
+        for i in 0..ds.len {
+            let d: Dot = ds[i]
+            match seen.remove(d) {
+                .Some(owner) => {
+                    if owner.second is .None && !(owner.first == member) {
+                        seen.insert(d, DotOwner { first: owner.first, second: Option<T>.Some(member.clone()) })
+                    } else {
+                        seen.insert(d, move owner)
+                    }
+                }
+                .None => {
+                    seen.insert(d, DotOwner { first: member.clone(), second: Option<T>.None })
+                }
+            }
+        }
+    }
+    let bad_dot: Option<Dot> = Option<Dot>.None
+    other.entries.for_each { other_member, other_vc =>
+        if bad_dot.is_none() {
+            let ds: [Dot] = other_vc.dots()
+            for i in 0..ds.len {
+                let d: Dot = ds[i]
+                if seen.get_view(d) is .Some(owner) {
+                    if !(owner.first == other_member) || owner.second.is_some() {
+                        bad_dot = Option<Dot>.Some(d)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if bad_dot is .Some(d) {
+        fail OrswotValidation.DoubleSpentDot { dot: d }
+    }
+}
+
+/// O((N + M) log(N + M)) join-semilattice merge with exact add-wins and deferred-removal handling.
+pub fn Orswot.merge<T: std.Ord + std.Clone + std.Storable>(mut s: Orswot<T>, other: Orswot<T>) {
+    let next_entries: std.BTreeMap<T, VClock> = std.BTreeMap.new<T, VClock>()
+    s.entries.for_each { entry, clock =>
+        match other.entries.get_view(entry) {
+            .Some(other_clock) => {
+                let common: VClock = VClock.intersection(clock, other_clock)
+                common.merge(other_clock.clone_without(s.clock))
+                common.merge(clock.clone_without(other.clock))
+                if !common.is_empty() {
+                    next_entries.insert(entry.clone(), move common)
+                }
+            }
+            .None => {
+                if !other.clock.descends(clock) {
+                    let kept: VClock = clock.clone_without(other.clock)
+                    if !kept.is_empty() {
+                        next_entries.insert(entry.clone(), move kept)
+                    }
+                }
+            }
+        }
+    }
+    other.entries.for_each { entry, other_clock =>
+        if !s.entries.contains(entry) && !s.clock.descends(other_clock) {
+            let kept: VClock = other_clock.clone_without(s.clock)
+            if !kept.is_empty() {
+                next_entries.insert(entry.clone(), move kept)
+            }
+        }
+    }
+    s.entries = move next_entries
+
+    // Merge deferred removals from `other` before advancing `s.clock`.
+    other.deferred.for_each { ck, members =>
+        orswot_apply_rm_set<T>(mut s, members, ck.clock)
+    }
+
+    s.clock.merge(other.clock)
+    orswot_apply_deferred<T>(mut s)
+}
+
+/// Forgets causal history dominated by `clock` across `clock`, `entries`, and `deferred`
+/// (required for reset-remove semantics when nested inside `ORMap`).
+pub fn Orswot.reset_remove<T: std.Ord + std.Clone>(mut s: Orswot<T>, clock: VClock) {
+    if clock.is_empty() {
+        return
+    }
+    s.clock.reset_remove(clock)
+
+    let next_entries: std.BTreeMap<T, VClock> = std.BTreeMap.new<T, VClock>()
+    s.entries.for_each { member, vc =>
+        let trimmed: VClock = vc.clone_without(clock)
+        if !trimmed.is_empty() {
+            next_entries.insert(member.clone(), move trimmed)
+        }
+    }
+    s.entries = move next_entries
+
+    let next_deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>> = std.BTreeMap.new<ClockKey, std.BTreeSet<T>>()
+    s.deferred.for_each { ck, members =>
+        let trimmed: VClock = ck.clock.clone_without(clock)
+        if !trimmed.is_empty() {
+            let nck: ClockKey = ClockKey { clock: move trimmed }
+            match next_deferred.remove(nck.clone()) {
+                .Some(existing) => {
+                    members.for_each { m =>
+                        let _ = existing.insert(m.clone())
+                    }
+                    next_deferred.insert(move nck, move existing)
+                }
+                .None => {
+                    next_deferred.insert(move nck, members.clone())
+                }
+            }
+        }
+    }
+    s.deferred = move next_deferred
+}

@@ -1,0 +1,324 @@
+/// State-based, op-based, and delta-state counter CRDTs: `GCounter` and `PNCounter`.
+///
+/// `GCounter` wraps a compact sorted `VClock` so merges run in O(n + m) and `delta(since)`
+/// emits only entries strictly newer than the peer's clock. `PNCounter` pairs two `GCounter`s
+/// (`pos` and `neg`) and evaluates `pos - neg` with exact 128-bit intermediate arithmetic
+/// (`carrying_add` / `borrowing_sub`) before clamping or checking against `i64`.
+namespace crdt
+
+/// Grow-only distributed counter backed by a compact sorted `VClock`.
+@derive(std.Eq, std.Hash, std.Show, std.Default)
+pub struct GCounter {
+    priv inner: VClock,
+}
+
+/// Returns an empty `GCounter` with value `0`.
+pub fn GCounter.new() -> GCounter {
+    GCounter { inner: VClock.new() }
+}
+
+/// Internal constructor from an existing `VClock`.
+priv fn gcounter_from_vclock(move inner: VClock) -> GCounter {
+    GCounter { inner: move inner }
+}
+
+/// True iff no actor has recorded a positive increment.
+@inline
+pub fn GCounter.is_empty(g: GCounter) -> bool {
+    g.inner.is_empty()
+}
+
+/// Number of actors with non-zero increments.
+@inline
+pub fn GCounter.len(g: GCounter) -> u64 {
+    g.inner.len()
+}
+
+/// Returns the individual contribution of `actor` (`0` when absent).
+@inline
+pub fn GCounter.actor_value(g: GCounter, actor: u64) -> u64 {
+    g.inner.get(actor)
+}
+
+/// Returns a snapshot of the underlying `VClock`.
+@inline
+pub fn GCounter.clock(g: GCounter) -> VClock {
+    g.inner.clone()
+}
+
+/// Borrows the underlying `VClock` without copying.
+@inline
+pub fn GCounter.clock_view(g: GCounter) -> view VClock {
+    g.inner
+}
+
+/// Pure op generator: returns the `Dot` that increments `actor` by `delta` (saturating at `u64.MAX`).
+@inline
+pub fn GCounter.inc_op(g: GCounter, actor: u64, delta: u64) -> Dot {
+    Dot.new(actor, g.inner.get(actor).saturating_add(delta))
+}
+
+/// Increments `actor`'s count by `delta` in place and returns the witnessing `Dot`.
+pub fn GCounter.inc(mut g: GCounter, actor: u64, delta: u64) -> Dot {
+    let op: Dot = g.inc_op(actor, delta)
+    g.inner.apply(op)
+    op
+}
+
+/// Increments `actor`'s count by `1` in place and returns the witnessing `Dot`.
+pub fn GCounter.inc_one(mut g: GCounter, actor: u64) -> Dot {
+    g.inc(actor, 1u64)
+}
+
+/// Applies an op `Dot` monotonically (idempotent).
+@inline
+pub fn GCounter.apply(mut g: GCounter, op: Dot) {
+    g.inner.apply(op)
+}
+
+/// Exact 128-bit unsigned sum `(lo, hi)` across all actors using branchless `carrying_add`.
+pub fn GCounter.read_u128(g: GCounter) -> (u64, u64) {
+    let ds: [Dot] = g.inner.dots()
+    let lo: u64 = 0u64
+    let hi: u64 = 0u64
+    for i in 0..ds.len {
+        let (next_lo, carry): (u64, bool) = lo.carrying_add(ds[i].counter, false)
+        lo = next_lo
+        if carry {
+            hi = hi.saturating_add(1u64)
+        }
+    }
+    (lo, hi)
+}
+
+/// Total counter sum across all actors, saturating at `u64.MAX` (never traps).
+pub fn GCounter.read(g: GCounter) -> u64 {
+    let (lo, hi): (u64, u64) = g.read_u128()
+    if hi > 0u64 { std.u64.MAX } else { lo }
+}
+
+/// Total counter sum across all actors, failing with `std.Overflow` if it exceeds `u64.MAX`.
+pub fn GCounter.checked_read(g: GCounter) -> u64 fails { std.Overflow } {
+    let (lo, hi): (u64, u64) = g.read_u128()
+    if hi > 0u64 {
+        fail std.Overflow {}
+    }
+    lo
+}
+
+/// Join-semilattice merge taking the pointwise maximum per actor.
+@inline
+pub fn GCounter.merge(mut g: GCounter, other: GCounter) {
+    g.inner.merge(other.inner)
+}
+
+/// Produces a minimal delta-state `GCounter` containing only entries strictly newer than `since`.
+pub fn GCounter.delta(g: GCounter, since: VClock) -> GCounter {
+    GCounter { inner: g.inner.clone_without(since) }
+}
+
+/// Forgets actor entries dominated by `clock` (for reset-remove semantics in `ORMap`).
+@inline
+pub fn GCounter.reset_remove(mut g: GCounter, clock: VClock) {
+    g.inner.reset_remove(clock)
+}
+
+/// Direction of an operation on a `PNCounter`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum PnDir {
+    Pos,
+    Neg,
+}
+
+/// Replicable operation on a `PNCounter`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct PnOp {
+    pub dot: Dot,
+    pub dir: PnDir,
+}
+
+/// Positive-Negative counter supporting both distributed increments and decrements.
+@derive(std.Eq, std.Hash, std.Show, std.Default)
+pub struct PNCounter {
+    priv pos: GCounter,
+    priv neg: GCounter,
+}
+
+/// Returns a new `PNCounter` initialized to `0`.
+pub fn PNCounter.new() -> PNCounter {
+    PNCounter { pos: GCounter.new(), neg: GCounter.new() }
+}
+
+/// Internal constructor from positive and negative `GCounter` halves.
+priv fn pncounter_from_parts(move pos: GCounter, move neg: GCounter) -> PNCounter {
+    PNCounter { pos: move pos, neg: move neg }
+}
+
+/// True iff neither positive nor negative increments have been recorded.
+@inline
+pub fn PNCounter.is_empty(c: PNCounter) -> bool {
+    c.pos.is_empty() && c.neg.is_empty()
+}
+
+/// Borrows the positive half `GCounter`.
+@inline
+pub fn PNCounter.pos_view(c: PNCounter) -> view GCounter {
+    c.pos
+}
+
+/// Borrows the negative half `GCounter`.
+@inline
+pub fn PNCounter.neg_view(c: PNCounter) -> view GCounter {
+    c.neg
+}
+
+/// Returns the saturating sum of positive increments.
+@inline
+pub fn PNCounter.pos_sum(c: PNCounter) -> u64 {
+    c.pos.read()
+}
+
+/// Returns the saturating sum of negative decrements.
+@inline
+pub fn PNCounter.neg_sum(c: PNCounter) -> u64 {
+    c.neg.read()
+}
+
+/// Returns a snapshot of the positive counter clock.
+@inline
+pub fn PNCounter.pos_clock(c: PNCounter) -> VClock {
+    c.pos.clock()
+}
+
+/// Returns a snapshot of the negative counter clock.
+@inline
+pub fn PNCounter.neg_clock(c: PNCounter) -> VClock {
+    c.neg.clock()
+}
+
+/// Pure op generator for incrementing by `delta`.
+@inline
+pub fn PNCounter.inc_op(c: PNCounter, actor: u64, delta: u64) -> PnOp {
+    PnOp { dot: c.pos.inc_op(actor, delta), dir: PnDir.Pos }
+}
+
+/// Pure op generator for decrementing by `delta`.
+@inline
+pub fn PNCounter.dec_op(c: PNCounter, actor: u64, delta: u64) -> PnOp {
+    PnOp { dot: c.neg.inc_op(actor, delta), dir: PnDir.Neg }
+}
+
+/// Increments `c` by `delta` for `actor` in place and returns the witnessing `PnOp`.
+pub fn PNCounter.inc(mut c: PNCounter, actor: u64, delta: u64) -> PnOp {
+    let dot: Dot = c.pos.inc(actor, delta)
+    PnOp { dot, dir: PnDir.Pos }
+}
+
+/// Decrements `c` by `delta` for `actor` in place and returns the witnessing `PnOp`.
+pub fn PNCounter.dec(mut c: PNCounter, actor: u64, delta: u64) -> PnOp {
+    let dot: Dot = c.neg.inc(actor, delta)
+    PnOp { dot, dir: PnDir.Neg }
+}
+
+/// Applies a `PnOp` monotonically (idempotent).
+pub fn PNCounter.apply(mut c: PNCounter, op: PnOp) {
+    match op.dir {
+        PnDir.Pos => c.pos.apply(op.dot),
+        PnDir.Neg => c.neg.apply(op.dot),
+    }
+}
+
+/// Unsigned 128-bit comparison `a >= b`.
+@inline
+priv fn u128_ge(alo: u64, ahi: u64, blo: u64, bhi: u64) -> bool {
+    ahi > bhi || (ahi == bhi && alo >= blo)
+}
+
+/// Unsigned 128-bit subtraction `a - b` (requires `a >= b`).
+@inline
+priv fn u128_sub(alo: u64, ahi: u64, blo: u64, bhi: u64) -> (u64, u64) {
+    let (dlo, borrow): (u64, bool) = alo.borrowing_sub(blo, false)
+    let (dhi, _): (u64, bool) = ahi.borrowing_sub(bhi, borrow)
+    (dlo, dhi)
+}
+
+/// Current signed value `pos - neg`, computed with exact 128-bit intermediate precision
+/// and clamped to `[i64.MIN, i64.MAX]` (never traps).
+pub fn PNCounter.read(c: PNCounter) -> i64 {
+    let (plo, phi): (u64, u64) = c.pos.read_u128()
+    let (nlo, nhi): (u64, u64) = c.neg.read_u128()
+    if u128_ge(plo, phi, nlo, nhi) {
+        let (dlo, dhi): (u64, u64) = u128_sub(plo, phi, nlo, nhi)
+        let max_pos: u64 = 9223372036854775807u64
+        if dhi > 0u64 || dlo > max_pos {
+            std.i64.MAX
+        } else {
+            dlo.to_i64()
+        }
+    } else {
+        let (dlo, dhi): (u64, u64) = u128_sub(nlo, nhi, plo, phi)
+        let max_neg_mag: u64 = 9223372036854775808u64
+        if dhi > 0u64 || dlo > max_neg_mag {
+            std.i64.MIN
+        } else if dlo == max_neg_mag {
+            std.i64.MIN
+        } else {
+            0i64 - dlo.to_i64()
+        }
+    }
+}
+
+/// Current signed value `pos - neg`, failing with `std.Overflow` if it falls outside `i64`.
+pub fn PNCounter.checked_read(c: PNCounter) -> i64 fails { std.Overflow } {
+    let (plo, phi): (u64, u64) = c.pos.read_u128()
+    let (nlo, nhi): (u64, u64) = c.neg.read_u128()
+    if u128_ge(plo, phi, nlo, nhi) {
+        let (dlo, dhi): (u64, u64) = u128_sub(plo, phi, nlo, nhi)
+        let max_pos: u64 = 9223372036854775807u64
+        if dhi > 0u64 || dlo > max_pos {
+            fail std.Overflow {}
+        }
+        dlo.to_i64()
+    } else {
+        let (dlo, dhi): (u64, u64) = u128_sub(nlo, nhi, plo, phi)
+        let max_neg_mag: u64 = 9223372036854775808u64
+        if dhi > 0u64 || dlo > max_neg_mag {
+            fail std.Overflow {}
+        }
+        if dlo == max_neg_mag {
+            std.i64.MIN
+        } else {
+            0i64 - dlo.to_i64()
+        }
+    }
+}
+
+/// Join-semilattice merge of both positive and negative halves.
+@inline
+pub fn PNCounter.merge(mut c: PNCounter, other: PNCounter) {
+    c.pos.merge(other.pos)
+    c.neg.merge(other.neg)
+}
+
+/// Returns a minimal delta-state `PNCounter` relative to peer positive and negative clocks.
+pub fn PNCounter.delta(c: PNCounter, since_pos: VClock, since_neg: VClock) -> PNCounter {
+    PNCounter {
+        pos: c.pos.delta(since_pos),
+        neg: c.neg.delta(since_neg),
+    }
+}
+
+/// Returns a minimal delta-state `PNCounter` relative to another replica `other`.
+pub fn PNCounter.delta_from(c: PNCounter, other: PNCounter) -> PNCounter {
+    PNCounter {
+        pos: c.pos.delta(other.pos.clock()),
+        neg: c.neg.delta(other.neg.clock()),
+    }
+}
+
+/// Forgets entries dominated by `clock` on both halves (reset-remove semantics).
+@inline
+pub fn PNCounter.reset_remove(mut c: PNCounter, clock: VClock) {
+    c.pos.reset_remove(clock)
+    c.neg.reset_remove(clock)
+}

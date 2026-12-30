@@ -1,0 +1,995 @@
+/// Causal map CRDTs:
+/// - `LWWMap<V>`: Last-Write-Wins key-value map (`str -> V`) with tombstone deletion and
+///   deterministic `(timestamp, actor)` tie-breaking.
+/// - `ORMap`: Recursive Observed-Remove Map with Riak-style typed fields `(key, kind)`,
+///   exact reset-remove & add-wins semantics over composable CRDT values (`CrdtVal`:
+///   `MVReg<str>`, `PNCounter`, `GCounter`, `Orswot<str>`, and nested `ORMap`).
+namespace crdt
+
+// ---------------------------------------------------------------------------
+// LWWMap<V> — Last-Write-Wins Map with Tombstone Deletion
+// ---------------------------------------------------------------------------
+
+/// Entry stored inside `LWWMap<V>`: `.Some(v)` is live, `.None` is a tombstone.
+@derive(Copy, std.Eq, std.Show)
+pub struct LwwMapEntry<V> {
+    pub value: Option<V>,
+    pub stamp: LwwStamp,
+}
+
+/// Last-Write-Wins Map keyed by `str` with deterministic `(timestamp, actor)` ordering
+/// and tombstone deletions.
+pub struct LWWMap<V> {
+    priv entries: std.BTreeMap<str, LwwMapEntry<V>>,
+}
+
+impl<V> std.Default for LWWMap<V> {
+    fn default() -> Self {
+        LWWMap { entries: std.BTreeMap.new<str, LwwMapEntry<V>>() }
+    }
+}
+
+impl<V: std.Eq> std.Eq for LWWMap<V> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries
+    }
+}
+
+impl<V: std.Show> std.Show for LWWMap<V> {
+    fn show(m: Self, mut out: str) {
+        out.push("LWWMap(")
+        std.Show.show(m.entries, mut out)
+        out.push(")")
+    }
+}
+
+/// Constructs an empty `LWWMap<V>`.
+pub fn LWWMap.new<V>() -> LWWMap<V> {
+    LWWMap { entries: std.BTreeMap.new<str, LwwMapEntry<V>>() }
+}
+
+/// Sets `key` to `val` if `(timestamp, actor)` is strictly newer than the existing entry
+/// (or equal to a tombstone stamp, breaking ties in favor of add-wins).
+pub fn LWWMap.set<V>(mut m: LWWMap<V>, move key: str, move val: V, timestamp: u64, actor: u64) -> bool {
+    let stamp: LwwStamp = LwwStamp { timestamp, actor }
+    if m.entries.get_view(key) is .Some(cur) {
+        let wins: bool = cur.stamp < stamp || (cur.stamp == stamp && cur.value is .None)
+        if !wins {
+            return false
+        }
+    }
+    m.entries.insert(move key, LwwMapEntry { value: Option<V>.Some(move val), stamp })
+    true
+}
+
+/// Marks `key` as removed (tombstone) if `(timestamp, actor)` is strictly newer than any
+/// existing entry for `key`.
+pub fn LWWMap.remove<V>(mut m: LWWMap<V>, move key: str, timestamp: u64, actor: u64) -> bool {
+    let stamp: LwwStamp = LwwStamp { timestamp, actor }
+    if m.entries.get_view(key) is .Some(cur) {
+        if !(cur.stamp < stamp) {
+            return false
+        }
+    }
+    m.entries.insert(move key, LwwMapEntry { value: Option<V>.None, stamp })
+    true
+}
+
+/// Returns an owned clone of the live value at `key`, or `.None` if absent or tombstoned.
+pub fn LWWMap.get<V: std.Clone>(m: LWWMap<V>, key: str) -> Option<V> {
+    match m.entries.get_cloned(key) {
+        .Some(entry) => entry.value,
+        .None => Option<V>.None,
+    }
+}
+
+/// Borrows the raw `LwwMapEntry<V>` (value or tombstone plus stamp) at `key` without cloning.
+pub fn LWWMap.get_entry_view<V>(m: LWWMap<V>, key: str) -> Option<view LwwMapEntry<V>> {
+    m.entries.get_view(key)
+}
+
+/// True iff `key` is currently live (present and not tombstoned).
+pub fn LWWMap.contains<V>(m: LWWMap<V>, key: str) -> bool {
+    match m.entries.get_view(key) {
+        .Some(entry) => entry.value.is_some(),
+        .None => false,
+    }
+}
+
+/// Returns all live keys in canonical sorted order.
+pub fn LWWMap.keys<V>(m: LWWMap<V>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    m.entries.for_each { k, entry =>
+        if entry.value.is_some() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+/// Number of currently live keys.
+pub fn LWWMap.len<V>(m: LWWMap<V>) -> u64 {
+    let count: u64 = 0u64
+    m.entries.for_each { _k, entry =>
+        if entry.value.is_some() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// True iff no live keys exist.
+pub fn LWWMap.is_empty<V>(m: LWWMap<V>) -> bool {
+    m.len() == 0u64
+}
+
+/// Number of tombstoned keys currently retained.
+pub fn LWWMap.tombstone_count<V>(m: LWWMap<V>) -> u64 {
+    let count: u64 = 0u64
+    m.entries.for_each { _k, entry =>
+        if entry.value.is_none() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Validates that no key in `m` and `other` shares an identical stamp with two distinct live values.
+pub fn LWWMap.validate_merge<V: std.Eq>(m: LWWMap<V>, other: LWWMap<V>) fails { LwwValidation } {
+    let conflict: bool = false
+    other.entries.for_each { k, oe =>
+        if !conflict {
+            if m.entries.get_view(k) is .Some(me) {
+                if me.stamp == oe.stamp {
+                    match (me.value, oe.value) {
+                        (.Some(mv), .Some(ov)) => {
+                            if !(mv == ov) {
+                                conflict = true
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    if conflict {
+        fail LwwValidation.ConflictingStamp
+    }
+}
+
+/// Join-semilattice merge picking the greater stamp per key (add-wins on equal stamp vs tombstone).
+pub fn LWWMap.merge<V: std.Clone>(mut m: LWWMap<V>, other: LWWMap<V>) {
+    other.entries.for_each { k, oe =>
+        let take_other: bool = match m.entries.get_view(k) {
+            .Some(me) => me.stamp < oe.stamp || (me.stamp == oe.stamp && me.value is .None && oe.value.is_some()),
+            .None => true,
+        }
+        if take_other {
+            m.entries.insert(k.clone(), oe.clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ORMap — Recursive Observed-Remove Causal Map (Riak typed fields + reset-remove)
+// ---------------------------------------------------------------------------
+
+/// Internal field kind tags matching `CrdtVal` variants (`0..=4`).
+priv const KIND_REG: u8 = 0u8
+priv const KIND_COUNTER: u8 = 1u8
+priv const KIND_GCOUNTER: u8 = 2u8
+priv const KIND_SET: u8 = 3u8
+priv const KIND_MAP: u8 = 4u8
+priv const KIND_COUNT: u8 = 5u8
+
+/// Composable CRDT value stored under a key in an `ORMap`.
+@derive(std.Eq, std.Show)
+pub enum CrdtVal {
+    Reg { reg: MVReg<str> },
+    Counter { counter: PNCounter },
+    GCounter { counter: GCounter },
+    Set { set: Orswot<str> },
+    Map { map: Box<ORMap> },
+}
+
+/// Returns the canonical field-kind tag for `v`.
+@inline
+priv fn crdt_val_kind(v: CrdtVal) -> u8 {
+    match v {
+        CrdtVal.Reg { .. } => KIND_REG,
+        CrdtVal.Counter { .. } => KIND_COUNTER,
+        CrdtVal.GCounter { .. } => KIND_GCOUNTER,
+        CrdtVal.Set { .. } => KIND_SET,
+        CrdtVal.Map { .. } => KIND_MAP,
+    }
+}
+
+/// Join-semilattice merge of two same-variant `CrdtVal` instances.
+pub fn CrdtVal.merge(mut a: CrdtVal, b: CrdtVal) {
+    let ra: u8 = crdt_val_kind(a)
+    let rb: u8 = crdt_val_kind(b)
+    if ra != rb {
+        if rb > ra {
+            a = b.clone()
+        }
+        return
+    }
+    let cur: CrdtVal = std.mem.replace(mut a, CrdtVal.GCounter { counter: GCounter.new() })
+    let merged: CrdtVal = match move cur {
+        CrdtVal.Reg { reg } => match b {
+            CrdtVal.Reg { reg: br } => {
+                reg.merge(br)
+                CrdtVal.Reg { reg: move reg }
+            }
+            _ => CrdtVal.Reg { reg: move reg },
+        },
+        CrdtVal.Counter { counter } => match b {
+            CrdtVal.Counter { counter: bc } => {
+                counter.merge(bc)
+                CrdtVal.Counter { counter: move counter }
+            }
+            _ => CrdtVal.Counter { counter: move counter },
+        },
+        CrdtVal.GCounter { counter } => match b {
+            CrdtVal.GCounter { counter: bg } => {
+                counter.merge(bg)
+                CrdtVal.GCounter { counter: move counter }
+            }
+            _ => CrdtVal.GCounter { counter: move counter },
+        },
+        CrdtVal.Set { set } => match b {
+            CrdtVal.Set { set: bset } => {
+                set.merge(bset)
+                CrdtVal.Set { set: move set }
+            }
+            _ => CrdtVal.Set { set: move set },
+        },
+        CrdtVal.Map { map } => match b {
+            CrdtVal.Map { map: bm } => {
+                let inner: ORMap = map.take()
+                inner.merge(bm.view())
+                map.set(move inner)
+                CrdtVal.Map { map: move map }
+            }
+            _ => CrdtVal.Map { map: move map },
+        },
+    }
+    a = move merged
+}
+
+/// Applies reset-remove recursively to the nested CRDT inside `v`.
+pub fn CrdtVal.reset_remove(mut v: CrdtVal, clock: VClock) {
+    if clock.is_empty() {
+        return
+    }
+    let cur: CrdtVal = std.mem.replace(mut v, CrdtVal.GCounter { counter: GCounter.new() })
+    let next: CrdtVal = match move cur {
+        CrdtVal.Reg { reg } => {
+            reg.reset_remove(clock)
+            CrdtVal.Reg { reg: move reg }
+        }
+        CrdtVal.Counter { counter } => {
+            counter.reset_remove(clock)
+            CrdtVal.Counter { counter: move counter }
+        }
+        CrdtVal.GCounter { counter } => {
+            counter.reset_remove(clock)
+            CrdtVal.GCounter { counter: move counter }
+        }
+        CrdtVal.Set { set } => {
+            set.reset_remove(clock)
+            CrdtVal.Set { set: move set }
+        }
+        CrdtVal.Map { map } => {
+            let inner: ORMap = map.take()
+            inner.reset_remove(clock)
+            map.set(move inner)
+            CrdtVal.Map { map: move map }
+        }
+    }
+    v = move next
+}
+
+/// Validates merge compatibility of two `CrdtVal` instances.
+pub fn CrdtVal.validate_merge(a: CrdtVal, b: CrdtVal) fails { ORMapValidation } {
+    match (a, b) {
+        (CrdtVal.Reg { reg: ar }, CrdtVal.Reg { reg: br }) => {
+            try {
+                ar.validate_merge(br)?
+            } catch {
+                MvValidation.ConflictingClock => fail ORMapValidation.NestedConflict
+            }
+        }
+        (CrdtVal.Set { set: aset }, CrdtVal.Set { set: bset }) => {
+            try {
+                aset.validate_merge(bset)?
+            } catch {
+                OrswotValidation.DoubleSpentDot { dot } => {
+                    fail ORMapValidation.NestedDoubleSpentDot { dot }
+                }
+            }
+        }
+        (CrdtVal.Map { map: am }, CrdtVal.Map { map: bm }) => {
+            am.view().validate_merge(bm.view())?
+        }
+        _ => (),
+    }
+}
+
+/// Validation errors returned by `ORMap.validate_merge`.
+@derive(std.Eq, std.Show)
+pub enum ORMapValidation {
+    DoubleSpentDot { dot: Dot, our_key: str, their_key: str },
+    NestedDoubleSpentDot { dot: Dot },
+    NestedConflict,
+}
+
+/// Typed field key `(name, kind)` ensuring each CRDT type under a key forms an independent
+/// product semilattice (Riak 2.0 `riak_dt_map` semantics).
+@derive(std.Eq, std.Ord, std.Show)
+priv struct TypedKey {
+    key: str,
+    kind: u8,
+}
+
+/// Internal entry pairing an entry-level causal clock with its nested CRDT value.
+@derive(std.Eq, std.Show)
+priv struct ORMapEntry {
+    clock: VClock,
+    val: CrdtVal,
+}
+
+/// Recursive Observed-Remove Map with reset-remove and add-wins semantics (`rust-crdt` `Map`
+/// + Riak typed field isolation).
+///
+/// If one replica removes key `k` while another concurrently updates `k`, merging keeps `k`
+/// with only the concurrent edits — any edits previously observed by the remover are reset.
+pub struct ORMap {
+    priv clock: VClock,
+    priv entries: std.BTreeMap<TypedKey, ORMapEntry>,
+    priv deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>>,
+}
+
+impl std.Default for ORMap {
+    fn default() -> Self {
+        ORMap.new()
+    }
+}
+
+impl std.Eq for ORMap {
+    fn eq(a: Self, b: Self) -> bool {
+        a.clock == b.clock && a.entries == b.entries && a.deferred == b.deferred
+    }
+}
+
+impl std.Show for ORMap {
+    fn show(m: Self, mut out: str) {
+        out.push("ORMap(clock: ")
+        std.Show.show(m.clock, mut out)
+        out.push(", entries: ")
+        std.Show.show(m.entries, mut out)
+        out.push(", deferred: ")
+        std.Show.show(m.deferred, mut out)
+        out.push(")")
+    }
+}
+
+/// Constructs an empty `ORMap`.
+pub fn ORMap.new() -> ORMap {
+    ORMap {
+        clock: VClock.new(),
+        entries: std.BTreeMap.new<TypedKey, ORMapEntry>(),
+        deferred: std.BTreeMap.new<ClockKey, std.BTreeSet<str>>(),
+    }
+}
+
+/// Internal constructor used by `codec`.
+priv fn ormap_from_parts(
+    move clock: VClock,
+    move entries: std.BTreeMap<TypedKey, ORMapEntry>,
+    move deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>>,
+) -> ORMap {
+    ORMap { clock: move clock, entries: move entries, deferred: move deferred }
+}
+
+/// Internal helper for `codec` encoding of typed entries (closure-free for recursion).
+priv fn ormap_entries_cloned(m: ORMap) -> Vec<(TypedKey, ORMapEntry)> {
+    m.entries.entries_cloned()
+}
+
+/// Internal helper for `codec` encoding of deferred key removals.
+priv fn ormap_deferred_cloned(m: ORMap) -> Vec<(ClockKey, std.BTreeSet<str>)> {
+    m.deferred.entries_cloned()
+}
+
+/// Internal constructor for `TypedKey` used by `codec`.
+priv fn ormap_typed_key(move key: str, kind: u8) -> TypedKey {
+    TypedKey { key: move key, kind }
+}
+
+/// Internal constructor for `ORMapEntry` used by `codec`.
+priv fn ormap_entry_new(move clock: VClock, move val: CrdtVal) -> ORMapEntry {
+    ORMapEntry { clock: move clock, val: move val }
+}
+
+/// Returns a snapshot of the aggregate causal clock of `m`.
+@inline
+pub fn ORMap.clock(m: ORMap) -> VClock {
+    m.clock.clone()
+}
+
+/// Borrows the aggregate causal clock of `m`.
+@inline
+pub fn ORMap.clock_view(m: ORMap) -> view VClock {
+    m.clock
+}
+
+/// Number of distinct live keys currently in `m`.
+pub fn ORMap.len(m: ORMap) -> u64 {
+    m.keys().len()
+}
+
+/// True iff `m` contains no keys.
+@inline
+pub fn ORMap.is_empty(m: ORMap) -> bool {
+    m.entries.is_empty()
+}
+
+/// Number of deferred removal groups waiting for causal catch-up.
+@inline
+pub fn ORMap.deferred_len(m: ORMap) -> u64 {
+    m.deferred.len()
+}
+
+/// True iff any typed field for `key` is currently present in `m`.
+pub fn ORMap.contains(m: ORMap, key: str) -> bool {
+    for kind in 0u8..KIND_COUNT {
+        if m.entries.contains(TypedKey { key: key.clone(), kind }) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all distinct live key names in canonical sorted order.
+pub fn ORMap.keys(m: ORMap) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    m.entries.for_each { tk, _entry =>
+        let n: u64 = out.len()
+        if n == 0u64 || out[n - 1u64] != tk.key {
+            out.push(tk.key.clone())
+        }
+    }
+    out
+}
+
+/// Returns the causal read context for the whole map.
+pub fn ORMap.read_ctx(m: ORMap) -> ReadCtx<()> {
+    ReadCtx {
+        add_clock: m.clock.clone(),
+        rm_clock: m.clock.clone(),
+        val: (),
+    }
+}
+
+/// Returns the live `CrdtVal` at `key` (picking the highest kind deterministically if
+/// concurrent replicas wrote distinct CRDT types to `key`), or `.None` if absent.
+pub fn ORMap.get(m: ORMap, key: str) -> Option<CrdtVal> {
+    let k: u8 = KIND_COUNT
+    while k > 0u8 {
+        k -= 1u8
+        if m.entries.get_view(TypedKey { key: key.clone(), kind: k }) is .Some(entry) {
+            return Option<CrdtVal>.Some(entry.val.clone())
+        }
+    }
+    Option<CrdtVal>.None
+}
+
+/// Returns the `MVReg<str>` stored under `key`, if present.
+pub fn ORMap.get_reg(m: ORMap, key: str) -> Option<MVReg<str>> {
+    match m.entries.get_view(TypedKey { key: key.clone(), kind: KIND_REG }) {
+        .Some(entry) => match entry.val {
+            CrdtVal.Reg { reg } => Option<MVReg<str>>.Some(reg.clone()),
+            _ => Option<MVReg<str>>.None,
+        },
+        .None => Option<MVReg<str>>.None,
+    }
+}
+
+/// Returns the `PNCounter` stored under `key`, if present.
+pub fn ORMap.get_counter(m: ORMap, key: str) -> Option<PNCounter> {
+    match m.entries.get_view(TypedKey { key: key.clone(), kind: KIND_COUNTER }) {
+        .Some(entry) => match entry.val {
+            CrdtVal.Counter { counter } => Option<PNCounter>.Some(counter.clone()),
+            _ => Option<PNCounter>.None,
+        },
+        .None => Option<PNCounter>.None,
+    }
+}
+
+/// Returns the `Orswot<str>` stored under `key`, if present.
+pub fn ORMap.get_set(m: ORMap, key: str) -> Option<Orswot<str>> {
+    match m.entries.get_view(TypedKey { key: key.clone(), kind: KIND_SET }) {
+        .Some(entry) => match entry.val {
+            CrdtVal.Set { set } => Option<Orswot<str>>.Some(set.clone()),
+            _ => Option<Orswot<str>>.None,
+        },
+        .None => Option<Orswot<str>>.None,
+    }
+}
+
+/// Returns the nested `ORMap` stored under `key`, if present.
+pub fn ORMap.get_map(m: ORMap, key: str) -> Option<ORMap> {
+    match m.entries.get_view(TypedKey { key: key.clone(), kind: KIND_MAP }) {
+        .Some(entry) => match entry.val {
+            CrdtVal.Map { map } => Option<ORMap>.Some(map.get()),
+            _ => Option<ORMap>.None,
+        },
+        .None => Option<ORMap>.None,
+    }
+}
+
+/// Retrieves the value at `key` together with its exact `ReadCtx` (`rm_clock` joins all
+/// observed entry clocks for `key`).
+pub fn ORMap.get_ctx(m: ORMap, key: str) -> ReadCtx<Option<CrdtVal>> {
+    let rm_clock: VClock = VClock.new()
+    let val: Option<CrdtVal> = Option<CrdtVal>.None
+    for kind in 0u8..KIND_COUNT {
+        if m.entries.get_view(TypedKey { key: key.clone(), kind }) is .Some(entry) {
+            rm_clock.merge(entry.clock)
+            val = Option<CrdtVal>.Some(entry.val.clone())
+        }
+    }
+    ReadCtx { add_clock: m.clock.clone(), rm_clock, val: move val }
+}
+
+/// Helper: records `keys` into `m.deferred` under `clock`, unioning with existing keys if present.
+priv fn ormap_defer_keys(mut m: ORMap, clock: VClock, keys: std.BTreeSet<str>) {
+    if keys.is_empty() {
+        return
+    }
+    let ck: ClockKey = ClockKey { clock: clock.clone() }
+    match m.deferred.remove(ck.clone()) {
+        .Some(existing) => {
+            keys.for_each { k =>
+                let _ = existing.insert(k.clone())
+            }
+            m.deferred.insert(move ck, move existing)
+        }
+        .None => {
+            m.deferred.insert(move ck, keys.clone())
+        }
+    }
+}
+
+/// Helper: applies a keyset removal witnessed by `clock` across all field kinds,
+/// deferring when `clock` is not `<= m.clock`.
+priv fn ormap_apply_keyset_rm(mut m: ORMap, keys: std.BTreeSet<str>, clock: VClock) {
+    keys.for_each { key =>
+        for kind in 0u8..KIND_COUNT {
+            let tk: TypedKey = TypedKey { key: key.clone(), kind }
+            if m.entries.remove(tk.clone()) is .Some(entry) {
+                entry.clock.reset_remove(clock)
+                if !entry.clock.is_empty() {
+                    entry.val.reset_remove(clock)
+                    m.entries.insert(move tk, move entry)
+                }
+            }
+        }
+    }
+    let ord: ClockOrder = m.clock.partial_cmp(clock)
+    if ord is ClockOrder.Concurrent | ClockOrder.Less {
+        ormap_defer_keys(mut m, clock, keys)
+    }
+}
+
+/// Re-applies all deferred key removals after `m.clock` advances.
+priv fn ormap_apply_deferred(mut m: ORMap) {
+    if m.deferred.is_empty() {
+        return
+    }
+    let pending: Vec<(ClockKey, std.BTreeSet<str>)> = Vec.with_capacity<(ClockKey, std.BTreeSet<str>)>(m.deferred.len())
+    while m.deferred.pop_first() is .Some(pair) {
+        pending.push(move pair)
+    }
+    for pair in move pending {
+        let (ck, keys): (ClockKey, std.BTreeSet<str>) = move pair
+        ormap_apply_keyset_rm(mut m, keys, ck.clock)
+    }
+}
+
+/// Drops any locally-observed entries of other CRDT kinds under `key` (their dots remain in
+/// `m.clock`, so peers merging with `m` drop those old entries cleanly).
+priv fn ormap_drop_other_kinds(mut m: ORMap, key: str, keep_kind: u8) {
+    for kind in 0u8..KIND_COUNT {
+        if kind != keep_kind {
+            let _ = m.entries.remove(TypedKey { key: key.clone(), kind })
+        }
+    }
+}
+
+/// Core causal update helper for a single typed slot `(key, kind)`.
+priv fn ormap_update_typed(
+    mut m: ORMap,
+    move key: str,
+    kind: u8,
+    ctx: AddCtx,
+    move default_val: CrdtVal,
+    f: |mut CrdtVal, AddCtx| -> Dot,
+) {
+    let base_dot: Dot = ctx.dot
+    if base_dot.counter == 0u64 || m.clock.get(base_dot.actor) >= base_dot.counter {
+        return
+    }
+    ormap_drop_other_kinds(mut m, key, kind)
+    let tk: TypedKey = TypedKey { key: move key, kind }
+    let entry: ORMapEntry = match m.entries.remove(tk.clone()) {
+        .Some(existing) => move existing,
+        .None => ORMapEntry { clock: VClock.new(), val: move default_val },
+    }
+    let entry_clock: VClock = entry.clock.clone()
+    entry_clock.apply(base_dot)
+    let entry_ctx: AddCtx = AddCtx { clock: entry_clock, dot: base_dot }
+    let witness_dot: Dot = f(mut entry.val, entry_ctx)
+    let final_counter: u64 = if witness_dot.counter >= base_dot.counter { witness_dot.counter } else { base_dot.counter }
+    let final_dot: Dot = Dot.new(base_dot.actor, final_counter)
+    entry.clock.apply(final_dot)
+    m.entries.insert(move tk, move entry)
+    m.clock.apply(final_dot)
+    ormap_apply_deferred(mut m)
+}
+
+/// Writes `val` into the `MVReg<str>` at `key` using explicit `AddCtx`.
+pub fn ORMap.set_reg(mut m: ORMap, move key: str, move val: str, ctx: AddCtx) {
+    ormap_update_typed(
+        mut m,
+        move key,
+        KIND_REG,
+        ctx,
+        CrdtVal.Reg { reg: MVReg.new<str>() },
+        { (mut cv: CrdtVal, actx: AddCtx) -> Dot =>
+            let cur: CrdtVal = std.mem.replace(mut cv, CrdtVal.GCounter { counter: GCounter.new() })
+            cv = match move cur {
+                CrdtVal.Reg { reg } => {
+                    reg.write(val.clone(), actx)
+                    CrdtVal.Reg { reg: move reg }
+                }
+                _ => {
+                    let nr: MVReg<str> = MVReg.new<str>()
+                    nr.write(val.clone(), actx)
+                    CrdtVal.Reg { reg: move nr }
+                }
+            }
+            actx.dot
+        },
+    )
+}
+
+/// Ergonomic shorthand: writes `val` into the `MVReg<str>` under `key` for `actor`.
+pub fn ORMap.set(mut m: ORMap, move key: str, move val: str, actor: u64) {
+    let ctx: AddCtx = m.get_ctx(key).derive_add_ctx(actor)
+    m.set_reg(move key, move val, ctx)
+}
+
+/// Increments the `PNCounter` under `key` by `delta` using `ctx` (ensuring `entry.clock`
+/// always dominates the counter's internal actor dot for exact reset-remove semantics).
+pub fn ORMap.inc_counter(mut m: ORMap, move key: str, delta: u64, ctx: AddCtx) {
+    let actor: u64 = ctx.dot.actor
+    ormap_update_typed(
+        mut m,
+        move key,
+        KIND_COUNTER,
+        ctx,
+        CrdtVal.Counter { counter: PNCounter.new() },
+        { (mut cv: CrdtVal, actx: AddCtx) -> Dot =>
+            let cur: CrdtVal = std.mem.replace(mut cv, CrdtVal.GCounter { counter: GCounter.new() })
+            let out_dot: Dot = actx.dot
+            cv = match move cur {
+                CrdtVal.Counter { counter } => {
+                    let op: PnOp = counter.inc(actor, delta)
+                    out_dot = op.dot
+                    CrdtVal.Counter { counter: move counter }
+                }
+                _ => {
+                    let nc: PNCounter = PNCounter.new()
+                    let op: PnOp = nc.inc(actor, delta)
+                    out_dot = op.dot
+                    CrdtVal.Counter { counter: move nc }
+                }
+            }
+            out_dot
+        },
+    )
+}
+
+/// Decrements the `PNCounter` under `key` by `delta` using `ctx`.
+pub fn ORMap.dec_counter(mut m: ORMap, move key: str, delta: u64, ctx: AddCtx) {
+    let actor: u64 = ctx.dot.actor
+    ormap_update_typed(
+        mut m,
+        move key,
+        KIND_COUNTER,
+        ctx,
+        CrdtVal.Counter { counter: PNCounter.new() },
+        { (mut cv: CrdtVal, actx: AddCtx) -> Dot =>
+            let cur: CrdtVal = std.mem.replace(mut cv, CrdtVal.GCounter { counter: GCounter.new() })
+            let out_dot: Dot = actx.dot
+            cv = match move cur {
+                CrdtVal.Counter { counter } => {
+                    let op: PnOp = counter.dec(actor, delta)
+                    out_dot = op.dot
+                    CrdtVal.Counter { counter: move counter }
+                }
+                _ => {
+                    let nc: PNCounter = PNCounter.new()
+                    let op: PnOp = nc.dec(actor, delta)
+                    out_dot = op.dot
+                    CrdtVal.Counter { counter: move nc }
+                }
+            }
+            out_dot
+        },
+    )
+}
+
+/// Adds `elem` into the `Orswot<str>` under `key` using `ctx`.
+pub fn ORMap.add_to_set(mut m: ORMap, move key: str, move elem: str, ctx: AddCtx) {
+    ormap_update_typed(
+        mut m,
+        move key,
+        KIND_SET,
+        ctx,
+        CrdtVal.Set { set: Orswot.new<str>() },
+        { (mut cv: CrdtVal, actx: AddCtx) -> Dot =>
+            let cur: CrdtVal = std.mem.replace(mut cv, CrdtVal.GCounter { counter: GCounter.new() })
+            cv = match move cur {
+                CrdtVal.Set { set } => {
+                    set.add(elem.clone(), actx)
+                    CrdtVal.Set { set: move set }
+                }
+                _ => {
+                    let ns: Orswot<str> = Orswot.new<str>()
+                    ns.add(elem.clone(), actx)
+                    CrdtVal.Set { set: move ns }
+                }
+            }
+            actx.dot
+        },
+    )
+}
+
+/// Updates a nested `ORMap` under `key` recursively using `ctx` and callback `f`.
+pub fn ORMap.update_map(mut m: ORMap, move key: str, ctx: AddCtx, f: |mut ORMap, AddCtx| -> ()) {
+    ormap_update_typed(
+        mut m,
+        move key,
+        KIND_MAP,
+        ctx,
+        CrdtVal.Map { map: Box.new(ORMap.new()) },
+        { (mut cv: CrdtVal, actx: AddCtx) -> Dot =>
+            let cur: CrdtVal = std.mem.replace(mut cv, CrdtVal.GCounter { counter: GCounter.new() })
+            let out_dot: Dot = actx.dot
+            cv = match move cur {
+                CrdtVal.Map { map } => {
+                    let inner: ORMap = map.take()
+                    f(mut inner, actx)
+                    let c: u64 = inner.clock_view().get(actx.dot.actor)
+                    if c > out_dot.counter {
+                        out_dot = Dot.new(actx.dot.actor, c)
+                    }
+                    map.set(move inner)
+                    CrdtVal.Map { map: move map }
+                }
+                _ => {
+                    let inner: ORMap = ORMap.new()
+                    f(mut inner, actx)
+                    let c: u64 = inner.clock_view().get(actx.dot.actor)
+                    if c > out_dot.counter {
+                        out_dot = Dot.new(actx.dot.actor, c)
+                    }
+                    CrdtVal.Map { map: Box.new(move inner) }
+                }
+            }
+            out_dot
+        },
+    )
+}
+
+/// Removes `key` causally using explicit `RmCtx` (supports deferred removals).
+pub fn ORMap.remove_ctx(mut m: ORMap, move key: str, ctx: RmCtx) {
+    let keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let _ = keys.insert(move key)
+    ormap_apply_keyset_rm(mut m, keys, ctx.clock)
+}
+
+/// Ergonomic remove: derives an exact `RmCtx` for `key` and removes it.
+pub fn ORMap.remove(mut m: ORMap, key: str) {
+    let ctx: RmCtx = m.get_ctx(key).derive_rm_ctx()
+    m.remove_ctx(key.clone(), ctx)
+}
+
+/// O((N + M) log(N + M)) symmetric validation detecting double-spent dots across keys and nested CRDTs.
+pub fn ORMap.validate_merge(m: ORMap, other: ORMap) fails { ORMapValidation } {
+    let seen: std.BTreeMap<Dot, DotOwner<str>> = std.BTreeMap.new<Dot, DotOwner<str>>()
+    m.entries.for_each { tk, entry =>
+        let ds: [Dot] = entry.clock.dots()
+        for i in 0..ds.len {
+            let d: Dot = ds[i]
+            match seen.remove(d) {
+                .Some(owner) => {
+                    if owner.second is .None && !(owner.first == tk.key) {
+                        seen.insert(d, DotOwner { first: owner.first, second: Option<str>.Some(tk.key.clone()) })
+                    } else {
+                        seen.insert(d, move owner)
+                    }
+                }
+                .None => {
+                    seen.insert(d, DotOwner { first: tk.key.clone(), second: Option<str>.None })
+                }
+            }
+        }
+    }
+    let err: Option<ORMapValidation> = Option<ORMapValidation>.None
+    other.entries.for_each { other_tk, other_entry =>
+        if err.is_none() {
+            let ds: [Dot] = other_entry.clock.dots()
+            for i in 0..ds.len {
+                let d: Dot = ds[i]
+                if seen.get_view(d) is .Some(owner) {
+                    if !(owner.first == other_tk.key) {
+                        err = Option<ORMapValidation>.Some(ORMapValidation.DoubleSpentDot {
+                            dot: d,
+                            our_key: owner.first.clone(),
+                            their_key: other_tk.key.clone(),
+                        })
+                        break
+                    }
+                    if owner.second is .Some(sec) {
+                        err = Option<ORMapValidation>.Some(ORMapValidation.DoubleSpentDot {
+                            dot: d,
+                            our_key: sec.clone(),
+                            their_key: other_tk.key.clone(),
+                        })
+                        break
+                    }
+                }
+            }
+            if err.is_none() {
+                if m.entries.get_view(other_tk) is .Some(our_entry) {
+                    if our_entry.clock.is_concurrent(other_entry.clock) {
+                        try {
+                            our_entry.val.validate_merge(other_entry.val)?
+                        } catch {
+                            ORMapValidation.DoubleSpentDot { dot, our_key, their_key } => {
+                                err = Option<ORMapValidation>.Some(ORMapValidation.DoubleSpentDot { dot, our_key, their_key })
+                            }
+                            ORMapValidation.NestedDoubleSpentDot { dot } => {
+                                err = Option<ORMapValidation>.Some(ORMapValidation.NestedDoubleSpentDot { dot })
+                            }
+                            ORMapValidation.NestedConflict => {
+                                err = Option<ORMapValidation>.Some(ORMapValidation.NestedConflict)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if err is .Some(e) {
+        fail e
+    }
+}
+
+/// Join-semilattice merge with exact per-side causal pruning before nested merge,
+/// reset-remove, add-wins, and deferred removal handling.
+pub fn ORMap.merge(mut m: ORMap, other: ORMap) {
+    let next_entries: std.BTreeMap<TypedKey, ORMapEntry> = std.BTreeMap.new<TypedKey, ORMapEntry>()
+
+    m.entries.for_each { tk, our_entry =>
+        match other.entries.get_view(tk) {
+            .Some(other_entry) => {
+                let inter: VClock = VClock.intersection(other_entry.clock, our_entry.clock)
+                let our_surv: VClock = inter.clone()
+                our_surv.merge(our_entry.clock.clone_without(other.clock))
+                let other_surv: VClock = inter.clone()
+                other_surv.merge(other_entry.clock.clone_without(m.clock))
+
+                if our_surv.is_empty() && other_surv.is_empty() {
+                    // Both replicas observed and removed each other's version of this field.
+                } else if other_surv.is_empty() {
+                    let v1: CrdtVal = our_entry.val.clone()
+                    let del1: VClock = our_entry.clock.clone_without(our_surv)
+                    v1.reset_remove(del1)
+                    next_entries.insert(tk.clone(), ORMapEntry { clock: move our_surv, val: move v1 })
+                } else if our_surv.is_empty() {
+                    let v2: CrdtVal = other_entry.val.clone()
+                    let del2: VClock = other_entry.clock.clone_without(other_surv)
+                    v2.reset_remove(del2)
+                    next_entries.insert(tk.clone(), ORMapEntry { clock: move other_surv, val: move v2 })
+                } else {
+                    let v1: CrdtVal = our_entry.val.clone()
+                    let del1: VClock = our_entry.clock.clone_without(our_surv)
+                    v1.reset_remove(del1)
+                    let v2: CrdtVal = other_entry.val.clone()
+                    let del2: VClock = other_entry.clock.clone_without(other_surv)
+                    v2.reset_remove(del2)
+                    v1.merge(v2)
+                    let common: VClock = our_surv
+                    common.merge(other_surv)
+                    next_entries.insert(tk.clone(), ORMapEntry { clock: move common, val: move v1 })
+                }
+            }
+            .None => {
+                if !other.clock.descends(our_entry.clock) {
+                    let kept_clock: VClock = our_entry.clock.clone_without(other.clock)
+                    if !kept_clock.is_empty() {
+                        let removed_info: VClock = other.clock.clone_without(kept_clock)
+                        let kept_val: CrdtVal = our_entry.val.clone()
+                        kept_val.reset_remove(removed_info)
+                        next_entries.insert(tk.clone(), ORMapEntry { clock: move kept_clock, val: move kept_val })
+                    }
+                }
+            }
+        }
+    }
+
+    other.entries.for_each { tk, other_entry =>
+        if !m.entries.contains(tk) && !m.clock.descends(other_entry.clock) {
+            let kept_clock: VClock = other_entry.clock.clone_without(m.clock)
+            if !kept_clock.is_empty() {
+                let removed_info: VClock = m.clock.clone_without(kept_clock)
+                let kept_val: CrdtVal = other_entry.val.clone()
+                kept_val.reset_remove(removed_info)
+                next_entries.insert(tk.clone(), ORMapEntry { clock: move kept_clock, val: move kept_val })
+            }
+        }
+    }
+
+    m.entries = move next_entries
+
+    other.deferred.for_each { ck, keys =>
+        ormap_apply_keyset_rm(mut m, keys, ck.clock)
+    }
+
+    m.clock.merge(other.clock)
+    ormap_apply_deferred(mut m)
+}
+
+/// Recursively forgets causal history dominated by `clock` across all entries and deferred removals.
+pub fn ORMap.reset_remove(mut m: ORMap, clock: VClock) {
+    if clock.is_empty() {
+        return
+    }
+    let next_entries: std.BTreeMap<TypedKey, ORMapEntry> = std.BTreeMap.new<TypedKey, ORMapEntry>()
+    m.entries.for_each { tk, entry =>
+        let trimmed_clock: VClock = entry.clock.clone_without(clock)
+        if !trimmed_clock.is_empty() {
+            let trimmed_val: CrdtVal = entry.val.clone()
+            trimmed_val.reset_remove(clock)
+            next_entries.insert(tk.clone(), ORMapEntry { clock: move trimmed_clock, val: move trimmed_val })
+        }
+    }
+    m.entries = move next_entries
+
+    let next_deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>> = std.BTreeMap.new<ClockKey, std.BTreeSet<str>>()
+    m.deferred.for_each { ck, keys =>
+        let trimmed: VClock = ck.clock.clone_without(clock)
+        if !trimmed.is_empty() {
+            let nck: ClockKey = ClockKey { clock: move trimmed }
+            match next_deferred.remove(nck.clone()) {
+                .Some(existing) => {
+                    keys.for_each { k =>
+                        let _ = existing.insert(k.clone())
+                    }
+                    next_deferred.insert(move nck, move existing)
+                }
+                .None => {
+                    next_deferred.insert(move nck, keys.clone())
+                }
+            }
+        }
+    }
+    m.deferred = move next_deferred
+    m.clock.reset_remove(clock)
+}

@@ -1,0 +1,646 @@
+/// Collaborative sequence / text CRDT: `RgaText` (Replicated Growable Array).
+///
+/// Each character is stored in a flat contiguous arena `Vec<RgaNode>` tagged by a globally
+/// unique Lamport identifier `OpId { counter, actor }` and its causal `parent: OpId`.
+/// Concurrent insertions at the same position are ordered deterministically by descending
+/// `OpId`, preventing character interleaving of concurrently typed runs.
+///
+/// Both state-based `merge` (O((N + M) log(N + M)) iterative pre-order DFS over the unified
+/// causal tree — zero recursion) and op-based `apply` (handling out-of-order inserts and
+/// deletes) converge identically on all replicas.
+namespace crdt
+
+/// Globally unique Lamport operation identifier for RGA elements.
+/// Total order: `(counter, actor)` ascending.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Default)
+pub struct OpId {
+    pub counter: u64,
+    pub actor: u64,
+}
+
+/// Sentinel parent identifier for elements inserted at the beginning of the document.
+pub const ROOT_OP_ID: OpId = OpId { counter: 0u64, actor: 0u64 }
+
+/// Constructs an `OpId`.
+@inline
+pub fn OpId.new(counter: u64, actor: u64) -> OpId {
+    OpId { counter, actor }
+}
+
+/// One character node in the flat `RgaText` arena.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct RgaNode {
+    pub id: OpId,
+    pub parent: OpId,
+    pub ch: u32,
+    pub deleted: bool,
+}
+
+/// Replicable op-based mutation for `RgaText`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum RgaOp {
+    Insert { node: RgaNode },
+    Delete { id: OpId },
+}
+
+/// Replicated Growable Array for collaborative UTF-8 text editing.
+///
+/// Maintains `nodes` in canonical RGA document order, `pending` for causally out-of-order
+/// inserts whose parent has not yet arrived, and `pending_deletes` for tombstones received
+/// before their matching insert.
+pub struct RgaText {
+    priv clock: u64,
+    priv live_len: u64,
+    priv nodes: Vec<RgaNode>,
+    priv pending: Vec<RgaNode>,
+    priv pending_deletes: std.BTreeSet<OpId>,
+}
+
+impl std.Default for RgaText {
+    fn default() -> Self {
+        RgaText.new()
+    }
+}
+
+impl std.Eq for RgaText {
+    fn eq(a: Self, b: Self) -> bool {
+        a.clock == b.clock
+            && a.live_len == b.live_len
+            && a.nodes == b.nodes
+            && a.pending == b.pending
+            && a.pending_deletes == b.pending_deletes
+    }
+}
+
+impl std.Show for RgaText {
+    fn show(r: Self, mut out: str) {
+        out.push("RgaText(\"")
+        out.push(r.to_str())
+        out.push("\", len: ")
+        std.text.push_u64(mut out, r.live_len)
+        out.push(", tombstones: ")
+        std.text.push_u64(mut out, r.tombstone_count())
+        out.push(")")
+    }
+}
+
+/// Constructs an empty `RgaText`.
+pub fn RgaText.new() -> RgaText {
+    RgaText {
+        clock: 0u64,
+        live_len: 0u64,
+        nodes: Vec.new<RgaNode>(),
+        pending: Vec.new<RgaNode>(),
+        pending_deletes: std.BTreeSet.new<OpId>(),
+    }
+}
+
+/// Validates a Unicode scalar value, replacing surrogates or out-of-range code points with U+FFFD.
+@inline
+priv fn rga_sanitize_scalar(ch: u32) -> u32 {
+    if ch <= 0x10FFFFu32 && (ch < 0xD800u32 || ch > 0xDFFFu32) {
+        ch
+    } else {
+        0xFFFDu32
+    }
+}
+
+/// True iff `ch` is a valid Unicode scalar value (not a surrogate and `<= U+10FFFF`).
+@inline
+priv fn rga_is_valid_scalar(ch: u32) -> bool {
+    ch <= 0x10FFFFu32 && (ch < 0xD800u32 || ch > 0xDFFFu32)
+}
+
+/// Inserts a `Copy` `RgaNode` at `idx <= v.len()` in place without failing.
+@inline
+priv fn vec_insert_node(mut v: Vec<RgaNode>, idx: u64, node: RgaNode) {
+    let n: u64 = v.len()
+    v.push(node)
+    if idx < n {
+        v.copy_within(idx + 1u64, idx, n - idx)
+        v[idx] = node
+    }
+}
+
+/// Splices a contiguous slice of `Copy` `RgaNode`s into `v` at `idx <= v.len()` in O(n + k).
+priv fn vec_splice_nodes(mut v: Vec<RgaNode>, idx: u64, batch: [RgaNode]) {
+    let k: u64 = batch.len
+    if k == 0u64 {
+        return
+    }
+    let n: u64 = v.len()
+    v.reserve(k)
+    for i in 0..k {
+        v.push(batch[i])
+    }
+    if idx < n {
+        v.copy_within(idx + k, idx, n - idx)
+        for i in 0..k {
+            v[idx + i] = batch[i]
+        }
+    }
+}
+
+/// Number of currently visible (non-deleted) Unicode scalars in O(1).
+@inline
+pub fn RgaText.len(r: RgaText) -> u64 {
+    r.live_len
+}
+
+/// True iff no visible characters remain.
+@inline
+pub fn RgaText.is_empty(r: RgaText) -> bool {
+    r.live_len == 0u64
+}
+
+/// Number of tombstone nodes retained in the arena in O(1).
+@inline
+pub fn RgaText.tombstone_count(r: RgaText) -> u64 {
+    r.nodes.len() - r.live_len
+}
+
+/// Total nodes in the document arena (live + tombstones).
+@inline
+pub fn RgaText.total_nodes(r: RgaText) -> u64 {
+    r.nodes.len()
+}
+
+/// Number of out-of-order nodes waiting for their parent to arrive.
+@inline
+pub fn RgaText.pending_count(r: RgaText) -> u64 {
+    r.pending.len()
+}
+
+/// Current Lamport clock value.
+@inline
+pub fn RgaText.clock(r: RgaText) -> u64 {
+    r.clock
+}
+
+/// Borrows the arena nodes in document order without copying.
+@inline
+pub fn RgaText.nodes(r: RgaText) -> [RgaNode] {
+    r.nodes.view_of()
+}
+
+/// Internal read access for `codec`.
+priv fn rga_pending_view(r: RgaText) -> [RgaNode] {
+    r.pending.view_of()
+}
+
+/// Internal read access for `codec`.
+priv fn rga_pending_deletes_view(r: RgaText) -> view std.BTreeSet<OpId> {
+    r.pending_deletes
+}
+
+/// Returns the `index`-th visible Unicode scalar, or `.None` if `index >= r.len()`.
+pub fn RgaText.char_at(r: RgaText, index: u64) -> Option<u32> {
+    if index >= r.live_len {
+        return Option<u32>.None
+    }
+    let ns: [RgaNode] = r.nodes.view_of()
+    let seen: u64 = 0u64
+    for i in 0..ns.len {
+        if !ns[i].deleted {
+            if seen == index {
+                return Option<u32>.Some(ns[i].ch)
+            }
+            seen += 1u64
+        }
+    }
+    Option<u32>.None
+}
+
+/// Renders all live characters in document order as a UTF-8 `str`.
+pub fn RgaText.to_str(r: RgaText) -> str {
+    let out: str = std.text.with_capacity(r.live_len)
+    let ns: [RgaNode] = r.nodes.view_of()
+    for i in 0..ns.len {
+        if !ns[i].deleted {
+            std.text.push_scalar(mut out, ns[i].ch)
+        }
+    }
+    out
+}
+
+/// Locates `(parent_id, insert_pos)` for inserting before visible index `index` (clamped to `live_len`).
+priv fn rga_find_insert_anchor(r: RgaText, index: u64) -> (OpId, u64) {
+    let target: u64 = if index > r.live_len { r.live_len } else { index }
+    if target == 0u64 {
+        return (ROOT_OP_ID, 0u64)
+    }
+    let ns: [RgaNode] = r.nodes.view_of()
+    let seen: u64 = 0u64
+    for i in 0..ns.len {
+        if !ns[i].deleted {
+            seen += 1u64
+            if seen == target {
+                return (ns[i].id, i + 1u64)
+            }
+        }
+    }
+    (ROOT_OP_ID, 0u64)
+}
+
+/// Inserts a single Unicode scalar `ch` at visible `index` (clamped to `r.len()`),
+/// returning the generated `RgaOp` for optional op-based replication.
+pub fn RgaText.insert_at(mut r: RgaText, index: u64, ch: u32, actor: u64) -> RgaOp {
+    let (parent, start_pos): (OpId, u64) = rga_find_insert_anchor(r, index)
+    r.clock = r.clock.saturating_add(1u64)
+    let id: OpId = OpId { counter: r.clock, actor }
+    let node: RgaNode = RgaNode {
+        id,
+        parent,
+        ch: rga_sanitize_scalar(ch),
+        deleted: false,
+    }
+    let pos: u64 = start_pos
+    let n: u64 = r.nodes.len()
+    while pos < n && r.nodes[pos].id > node.id {
+        pos += 1u64
+    }
+    vec_insert_node(mut r.nodes, pos, node)
+    r.live_len += 1u64
+    RgaOp.Insert { node }
+}
+
+/// Inserts all Unicode scalars of `text` starting at visible `index` (clamped to `r.len()`)
+/// in a single O(N + k) splice, returning the generated ops.
+pub fn RgaText.insert_str(mut r: RgaText, index: u64, text: str, actor: u64) -> Vec<RgaOp> {
+    if text.is_empty() {
+        return Vec.new<RgaOp>()
+    }
+    let (parent, start_pos): (OpId, u64) = rga_find_insert_anchor(r, index)
+    let batch: Vec<RgaNode> = Vec.new<RgaNode>()
+    let ops: Vec<RgaOp> = Vec.new<RgaOp>()
+    let prev: OpId = parent
+    for ch in text.chars() {
+        r.clock = r.clock.saturating_add(1u64)
+        let id: OpId = OpId { counter: r.clock, actor }
+        let node: RgaNode = RgaNode {
+            id,
+            parent: prev,
+            ch,
+            deleted: false,
+        }
+        batch.push(node)
+        ops.push(RgaOp.Insert { node })
+        prev = id
+    }
+    let k: u64 = batch.len()
+    if k == 0u64 {
+        return ops
+    }
+    let pos: u64 = start_pos
+    let first_id: OpId = batch[0u64].id
+    let n: u64 = r.nodes.len()
+    while pos < n && r.nodes[pos].id > first_id {
+        pos += 1u64
+    }
+    vec_splice_nodes(mut r.nodes, pos, batch.view_of())
+    r.live_len += k
+    ops
+}
+
+/// Tombstones the visible character at `index`, returning its `RgaOp.Delete` or `.None` if out of bounds.
+pub fn RgaText.delete_at(mut r: RgaText, index: u64) -> Option<RgaOp> {
+    if index >= r.live_len {
+        return Option<RgaOp>.None
+    }
+    let seen: u64 = 0u64
+    let n: u64 = r.nodes.len()
+    for i in 0..n {
+        if !r.nodes[i].deleted {
+            if seen == index {
+                let id: OpId = r.nodes[i].id
+                r.nodes[i].deleted = true
+                r.live_len -= 1u64
+                return Option<RgaOp>.Some(RgaOp.Delete { id })
+            }
+            seen += 1u64
+        }
+    }
+    Option<RgaOp>.None
+}
+
+/// Tombstones up to `count` visible characters starting at `start`, returning all generated delete ops.
+pub fn RgaText.delete_range(mut r: RgaText, start: u64, count: u64) -> Vec<RgaOp> {
+    let ops: Vec<RgaOp> = Vec.new<RgaOp>()
+    if count == 0u64 || start >= r.live_len {
+        return ops
+    }
+    let end: u64 = start.saturating_add(count)
+    let seen: u64 = 0u64
+    let removed: u64 = 0u64
+    let n: u64 = r.nodes.len()
+    for i in 0..n {
+        if !r.nodes[i].deleted {
+            if seen >= start && seen < end {
+                let id: OpId = r.nodes[i].id
+                r.nodes[i].deleted = true
+                ops.push(RgaOp.Delete { id })
+                removed += 1u64
+            }
+            seen += 1u64
+            if seen >= end {
+                break
+            }
+        }
+    }
+    r.live_len -= removed
+    ops
+}
+
+/// Helper: inserts `node` into the canonical `all` map, merging tombstones monotonically.
+priv fn rga_collect_node(mut all: std.BTreeMap<OpId, RgaNode>, node: RgaNode) {
+    if node.id.counter == 0u64 {
+        return
+    }
+    match all.remove(node.id) {
+        .Some(existing) => {
+            let merged: RgaNode = RgaNode {
+                id: existing.id,
+                parent: existing.parent,
+                ch: existing.ch,
+                deleted: existing.deleted || node.deleted,
+            }
+            all.insert(merged.id, merged)
+        }
+        .None => {
+            all.insert(node.id, node)
+        }
+    }
+}
+
+/// Canonical O(N log N) iterative pre-order DFS reconstruction of `RgaText` from a node set.
+///
+/// Children of each parent are collected in ascending `OpId` order (from `BTreeMap` order)
+/// and pushed onto an explicit LIFO stack so the largest `OpId` child is always visited first,
+/// matching the exact RGA total order with zero recursion and guaranteed cycle safety.
+priv fn rga_rebuild(
+    all: std.BTreeMap<OpId, RgaNode>,
+    del_set: std.BTreeSet<OpId>,
+    base_clock: u64,
+) -> RgaText {
+    let max_clock: u64 = base_clock
+    let total: u64 = all.len()
+    let flat: Vec<RgaNode> = Vec.with_capacity<RgaNode>(total)
+    let id_to_idx: std.BTreeMap<OpId, u64> = std.BTreeMap.new<OpId, u64>()
+
+    all.for_each { _id, node =>
+        let idx: u64 = flat.len()
+        let is_del: bool = node.deleted || del_set.contains(node.id)
+        let clean: RgaNode = RgaNode {
+            id: node.id,
+            parent: node.parent,
+            ch: rga_sanitize_scalar(node.ch),
+            deleted: is_del,
+        }
+        if clean.id.counter > max_clock {
+            max_clock = clean.id.counter
+        }
+        flat.push(clean)
+        id_to_idx.insert(clean.id, idx)
+    }
+
+    let next_pending_deletes: std.BTreeSet<OpId> = std.BTreeSet.new<OpId>()
+    del_set.for_each { del_id =>
+        if !id_to_idx.contains(del_id) {
+            let _ = next_pending_deletes.insert(del_id)
+        }
+    }
+
+    let root_slot: u64 = total
+    let children: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(total + 1u64)
+    for _ in 0..(total + 1u64) {
+        children.push(Vec.new<u64>())
+    }
+
+    for idx in 0..total {
+        let node: RgaNode = flat[idx]
+        if node.parent == ROOT_OP_ID {
+            children[root_slot].push(idx)
+        } else if id_to_idx.get_cloned(node.parent) is .Some(p_idx) {
+            if p_idx != idx {
+                children[p_idx].push(idx)
+            }
+        }
+    }
+
+    // Iterative pre-order DFS from `root_slot` (LIFO pops largest `OpId` first).
+    let visited: Vec<bool> = Vec.filled<bool>(total, false)
+    let ordered: Vec<RgaNode> = Vec.with_capacity<RgaNode>(total)
+    let live: u64 = 0u64
+    let stack: Vec<u64> = Vec.with_capacity<u64>(total + 1u64)
+    stack.push(root_slot)
+
+    while stack.try_pop() is .Some(u) {
+        if u == root_slot {
+            let cs: [u64] = children[root_slot].view_of()
+            for i in 0..cs.len {
+                stack.push(cs[i])
+            }
+        } else if !visited[u] {
+            visited[u] = true
+            let node: RgaNode = flat[u]
+            ordered.push(node)
+            if !node.deleted {
+                live += 1u64
+            }
+            let cs: [u64] = children[u].view_of()
+            for i in 0..cs.len {
+                let c: u64 = cs[i]
+                if !visited[c] {
+                    stack.push(c)
+                }
+            }
+        }
+    }
+
+    let orphans: Vec<RgaNode> = Vec.new<RgaNode>()
+    for idx in 0..total {
+        if !visited[idx] {
+            orphans.push(flat[idx])
+        }
+    }
+
+    RgaText {
+        clock: max_clock,
+        live_len: live,
+        nodes: move ordered,
+        pending: move orphans,
+        pending_deletes: move next_pending_deletes,
+    }
+}
+
+/// Internal canonical constructor used by `codec` after validating decoded nodes.
+priv fn rga_from_raw(
+    clock: u64,
+    nodes: [RgaNode],
+    pending: [RgaNode],
+    pending_deletes: std.BTreeSet<OpId>,
+) -> RgaText {
+    let all: std.BTreeMap<OpId, RgaNode> = std.BTreeMap.new<OpId, RgaNode>()
+    for i in 0..nodes.len {
+        rga_collect_node(mut all, nodes[i])
+    }
+    for i in 0..pending.len {
+        rga_collect_node(mut all, pending[i])
+    }
+    rga_rebuild(all, pending_deletes, clock)
+}
+
+/// Applies a single `RgaOp` idempotently (supports arbitrary out-of-order inserts and deletes).
+pub fn RgaText.apply(mut r: RgaText, op: RgaOp) {
+    match op {
+        RgaOp.Delete { id } => {
+            if id.counter == 0u64 {
+                return
+            }
+            let n: u64 = r.nodes.len()
+            for i in 0..n {
+                if r.nodes[i].id == id {
+                    if !r.nodes[i].deleted {
+                        r.nodes[i].deleted = true
+                        r.live_len -= 1u64
+                    }
+                    return
+                }
+            }
+            let pn: u64 = r.pending.len()
+            for i in 0..pn {
+                if r.pending[i].id == id {
+                    r.pending[i].deleted = true
+                    return
+                }
+            }
+            let _ = r.pending_deletes.insert(id)
+        }
+        RgaOp.Insert { node } => {
+            if node.id.counter == 0u64 {
+                return
+            }
+            let clean: RgaNode = RgaNode {
+                id: node.id,
+                parent: node.parent,
+                ch: rga_sanitize_scalar(node.ch),
+                deleted: node.deleted,
+            }
+            if clean.id.counter > r.clock {
+                r.clock = clean.id.counter
+            }
+            // Check duplicate in arena or pending.
+            let n: u64 = r.nodes.len()
+            for i in 0..n {
+                if r.nodes[i].id == clean.id {
+                    if clean.deleted && !r.nodes[i].deleted {
+                        r.nodes[i].deleted = true
+                        r.live_len -= 1u64
+                    }
+                    return
+                }
+            }
+            let pn: u64 = r.pending.len()
+            for i in 0..pn {
+                if r.pending[i].id == clean.id {
+                    if clean.deleted {
+                        r.pending[i].deleted = true
+                    }
+                    return
+                }
+            }
+            if r.pending_deletes.remove(clean.id) {
+                clean.deleted = true
+            }
+
+            // Fast path when Lamport invariant holds (`id > parent`) and no pending orphans wait.
+            let parent_pos: Option<u64> = if clean.parent == ROOT_OP_ID {
+                Option<u64>.Some(0u64)
+            } else {
+                let found: Option<u64> = Option<u64>.None
+                for i in 0..n {
+                    if r.nodes[i].id == clean.parent {
+                        found = Option<u64>.Some(i + 1u64)
+                        break
+                    }
+                }
+                found
+            }
+
+            if parent_pos is .Some(start_pos) {
+                if r.pending.is_empty() && clean.id > clean.parent {
+                    let pos: u64 = start_pos
+                    while pos < n && r.nodes[pos].id > clean.id {
+                        pos += 1u64
+                    }
+                    vec_insert_node(mut r.nodes, pos, clean)
+                    if !clean.deleted {
+                        r.live_len += 1u64
+                    }
+                    return
+                }
+                // Rebuild canonically to unblock any waiting pending descendants or handle non-Lamport ids.
+                let all: std.BTreeMap<OpId, RgaNode> = std.BTreeMap.new<OpId, RgaNode>()
+                let ns: [RgaNode] = r.nodes.view_of()
+                for i in 0..ns.len {
+                    rga_collect_node(mut all, ns[i])
+                }
+                let ps: [RgaNode] = r.pending.view_of()
+                for i in 0..ps.len {
+                    rga_collect_node(mut all, ps[i])
+                }
+                rga_collect_node(mut all, clean)
+                r = rga_rebuild(all, r.pending_deletes, r.clock)
+            } else {
+                // Parent not yet seen: keep in canonical sorted `pending` list.
+                let lo: u64 = 0u64
+                let hi: u64 = r.pending.len()
+                while lo < hi {
+                    let mid: u64 = lo + ((hi - lo) >> 1u64)
+                    if r.pending[mid].id < clean.id {
+                        lo = mid + 1u64
+                    } else {
+                        hi = mid
+                    }
+                }
+                vec_insert_node(mut r.pending, lo, clean)
+            }
+        }
+    }
+}
+
+/// Join-semilattice merge of two `RgaText` replicas in O((N + M) log(N + M)).
+/// Guaranteed commutative, associative, and idempotent regardless of delivery order.
+pub fn RgaText.merge(mut r: RgaText, other: RgaText) {
+    if other.nodes.is_empty() && other.pending.is_empty() && other.pending_deletes.is_empty() {
+        if other.clock > r.clock {
+            r.clock = other.clock
+        }
+        return
+    }
+    let all: std.BTreeMap<OpId, RgaNode> = std.BTreeMap.new<OpId, RgaNode>()
+    let an: [RgaNode] = r.nodes.view_of()
+    for i in 0..an.len {
+        rga_collect_node(mut all, an[i])
+    }
+    let ap: [RgaNode] = r.pending.view_of()
+    for i in 0..ap.len {
+        rga_collect_node(mut all, ap[i])
+    }
+    let bn: [RgaNode] = other.nodes.view_of()
+    for i in 0..bn.len {
+        rga_collect_node(mut all, bn[i])
+    }
+    let bp: [RgaNode] = other.pending.view_of()
+    for i in 0..bp.len {
+        rga_collect_node(mut all, bp[i])
+    }
+
+    let dels: std.BTreeSet<OpId> = r.pending_deletes.clone()
+    other.pending_deletes.for_each { del_id =>
+        let _ = dels.insert(del_id)
+    }
+
+    let max_clock: u64 = if r.clock >= other.clock { r.clock } else { other.clock }
+    r = rga_rebuild(all, dels, max_clock)
+}

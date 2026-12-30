@@ -1,0 +1,474 @@
+/// Unit, upstream `rust-crdt/test/list.rs` inspired regressions, collaborative text
+/// non-interleaving, out-of-order op delivery, Tape algebraic laws, binary codec roundtrips,
+/// canonical encoding equality, and adversarial fuzzing / anti-DoS tests.
+namespace crdt
+
+// ---------------------------------------------------------------------------
+// RgaText generators
+// ---------------------------------------------------------------------------
+
+priv fn gen_rga_for_actor(mut t: std.Tape, actor: u64) -> RgaText {
+    let doc: RgaText = RgaText.new()
+    let n: u64 = t.pick(12u64)
+    for _ in 0..n {
+        let len: u64 = doc.len()
+        let action: u64 = t.pick(3u64)
+        if action == 0u64 || len == 0u64 {
+            let pos: u64 = t.pick(len + 1u64)
+            let ch: u32 = 97u32 + t.pick(26u64).to_u32()
+            let _ = doc.insert_at(pos, ch, actor)
+        } else if action == 1u64 {
+            let pos: u64 = t.pick(len + 1u64)
+            let _ = doc.insert_str(pos, "xy", actor)
+        } else {
+            let pos: u64 = t.pick(len)
+            let _ = doc.delete_at(pos)
+        }
+    }
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// RgaText unit & regression tests
+// ---------------------------------------------------------------------------
+
+test "rga basic insert, append, delete, delete_range, unicode utf-8" {
+    let doc: RgaText = RgaText.new()
+    assert doc.is_empty()
+    assert doc.len() == 0u64
+    assert doc.tombstone_count() == 0u64
+
+    let _ = doc.insert_at(0u64, 97u32, 1u64) // 'a'
+    let _ = doc.insert_at(0u64, 98u32, 1u64) // 'b' before 'a'
+    let _ = doc.insert_at(99u64, 99u32, 1u64) // clamp append 'c'
+    let _ = doc.insert_at(1u64, 100u32, 1u64) // 'd' at 1
+    assert doc.to_str() == "bdac"
+    assert doc.len() == 4u64
+    assert doc.char_at(2u64) == Option<u32>.Some(97u32)
+    assert doc.char_at(4u64) is .None
+
+    let del_ops: Vec<RgaOp> = doc.delete_range(1u64, 2u64)
+    assert del_ops.len() == 2u64
+    assert doc.to_str() == "bc"
+    assert doc.len() == 2u64
+    assert doc.tombstone_count() == 2u64
+
+    // Full UTF-8 multi-byte Unicode (accents, emoji, CJK)
+    let udoc: RgaText = RgaText.new()
+    let _ = udoc.insert_str(0u64, "Olá 🌍 café 日本語", 1u64)
+    assert udoc.to_str() == "Olá 🌍 café 日本語"
+    assert udoc.len() == 14u64
+    let _ = udoc.delete_at(4u64) // remove 🌍
+    assert udoc.to_str() == "Olá  café 日本語"
+    assert udoc.len() == 13u64
+}
+
+test "rga concurrent typed words do not interleave" {
+    let a: RgaText = RgaText.new()
+    let b: RgaText = RgaText.new()
+    let _ = a.insert_str(0u64, "hello", 1u64)
+    let _ = b.insert_str(0u64, "world", 2u64)
+
+    let ab: RgaText = a.clone()
+    ab.merge(b)
+    let ba: RgaText = b.clone()
+    ba.merge(a)
+
+    assert ab == ba
+    // Actor 2 > Actor 1 at counter 1, so "world" precedes "hello" intact without interleaving!
+    assert ab.to_str() == "worldhello"
+}
+
+test "rga out-of-order inserts, delete-before-insert, and idempotent reapply" {
+    let src: RgaText = RgaText.new()
+    let ops: Vec<RgaOp> = src.insert_str(0u64, "abc", 1u64)
+    let del_b: RgaOp = match src.delete_at(1u64) {
+        .Some(op) => op,
+        .None => RgaOp.Delete { id: ROOT_OP_ID },
+    }
+    assert src.to_str() == "ac"
+
+    // Deliver in worst possible reverse order: delete('b'), insert('c'), insert('b'), insert('a')
+    let dst: RgaText = RgaText.new()
+    dst.apply(del_b)
+    dst.apply(ops[2u64])
+    assert dst.pending_count() == 1u64
+    dst.apply(ops[1u64])
+    assert dst.pending_count() == 2u64
+    dst.apply(ops[0u64])
+    assert dst.pending_count() == 0u64
+    assert dst.to_str() == "ac"
+    assert dst == src
+
+    // Re-applying earlier insert('b') must NEVER resurrect deleted 'b'
+    dst.apply(ops[1u64])
+    dst.apply(del_b)
+    assert dst.to_str() == "ac"
+    assert dst == src
+}
+
+test "rga deep middle inserts without stack overflow" {
+    let doc: RgaText = RgaText.new()
+    let expected: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..300u64 {
+        let mid: u64 = doc.len() / 2u64
+        let ch: u32 = 65u32 + (i % 26u64).to_u32()
+        let _ = doc.insert_at(mid, ch, 1u64)
+        let res: Result<(), NotFound> = try expected.insert_copy(mid, ch)
+        assert res.is_ok()
+    }
+    assert doc.len() == 300u64
+    let want: str = std.text.with_capacity(300u64)
+    for i in 0u64..300u64 {
+        std.text.push_scalar(mut want, expected[i])
+    }
+    assert doc.to_str() == want
+
+    // Merging with itself via iterative DFS on a 300-deep tree succeeds identically
+    let copy: RgaText = doc.clone()
+    copy.merge(doc)
+    assert copy == doc
+    assert copy.to_str() == want
+}
+
+test "rga semilattice laws and 4-replica collaborative convergence" (seed: u64, mut t: std.Tape) {
+    let a: RgaText = gen_rga_for_actor(mut t, 1u64)
+    let b: RgaText = gen_rga_for_actor(mut t, 2u64)
+    let c: RgaText = gen_rga_for_actor(mut t, 3u64)
+
+    let idem: RgaText = a.clone()
+    idem.merge(a)
+    assert idem == a
+
+    let ab: RgaText = a.clone()
+    ab.merge(b)
+    let ba: RgaText = b.clone()
+    ba.merge(a)
+    assert ab == ba
+    assert ab.to_str() == ba.to_str()
+
+    let lhs: RgaText = ab.clone()
+    lhs.merge(c)
+    let bc: RgaText = b.clone()
+    bc.merge(c)
+    let rhs: RgaText = a.clone()
+    rhs.merge(bc)
+    assert lhs == rhs
+    assert lhs.to_str() == rhs.to_str()
+
+    // 4-replica partitioned collaborative editing session
+    let nodes: Vec<RgaText> = [RgaText.new(), RgaText.new(), RgaText.new(), RgaText.new()]
+    let steps: u64 = t.pick(20u64) + 6u64
+    for _ in 0..steps {
+        let who: u64 = t.pick(4u64)
+        let action: u64 = t.pick(4u64)
+        if action == 0u64 {
+            let pos: u64 = t.pick(nodes[who].len() + 1u64)
+            let ch: u32 = 97u32 + t.pick(26u64).to_u32()
+            let _ = nodes[who].insert_at(pos, ch, who + 1u64)
+        } else if action == 1u64 {
+            let pos: u64 = t.pick(nodes[who].len() + 1u64)
+            let _ = nodes[who].insert_str(pos, "ab", who + 1u64)
+        } else if action == 2u64 {
+            if !nodes[who].is_empty() {
+                let pos: u64 = t.pick(nodes[who].len())
+                let _ = nodes[who].delete_at(pos)
+            }
+        } else {
+            let peer: u64 = t.pick(4u64)
+            let snap: RgaText = nodes[peer].clone()
+            nodes[who].merge(snap)
+        }
+    }
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            let snap: RgaText = nodes[j].clone()
+            nodes[i].merge(snap)
+        }
+    }
+    for i in 1u64..4u64 {
+        assert nodes[i] == nodes[0u64]
+        assert nodes[i].to_str() == nodes[0u64].to_str()
+    }
+}
+
+test "rga op-based reversed and duplicated delivery converges with state merge" (seed: u64, mut t: std.Tape) {
+    let r1: RgaText = RgaText.new()
+    let r2: RgaText = RgaText.new()
+    let ops1: Vec<RgaOp> = Vec.new<RgaOp>()
+    let ops2: Vec<RgaOp> = Vec.new<RgaOp>()
+
+    let n1: u64 = t.pick(8u64) + 1u64
+    for _ in 0..n1 {
+        let pos: u64 = t.pick(r1.len() + 1u64)
+        let ch: u32 = 97u32 + t.pick(26u64).to_u32()
+        ops1.push(r1.insert_at(pos, ch, 1u64))
+        if !r1.is_empty() && t.pick(3u64) == 0u64 {
+            if r1.delete_at(t.pick(r1.len())) is .Some(dop) {
+                ops1.push(dop)
+            }
+        }
+    }
+    let n2: u64 = t.pick(8u64) + 1u64
+    for _ in 0..n2 {
+        let pos: u64 = t.pick(r2.len() + 1u64)
+        let ch: u32 = 65u32 + t.pick(26u64).to_u32()
+        ops2.push(r2.insert_at(pos, ch, 2u64))
+        if !r2.is_empty() && t.pick(3u64) == 0u64 {
+            if r2.delete_at(t.pick(r2.len())) is .Some(dop) {
+                ops2.push(dop)
+            }
+        }
+    }
+
+    // State-based merge ground truth
+    let expected: RgaText = r1.clone()
+    expected.merge(r2)
+
+    // Op-based replica receiving ops in reverse order AND duplicated twice
+    let op_rep: RgaText = RgaText.new()
+    let i1: u64 = ops1.len()
+    while i1 > 0u64 {
+        i1 -= 1u64
+        op_rep.apply(ops1[i1])
+        op_rep.apply(ops1[i1])
+    }
+    let i2: u64 = ops2.len()
+    while i2 > 0u64 {
+        i2 -= 1u64
+        op_rep.apply(ops2[i2])
+        op_rep.apply(ops2[i2])
+    }
+    assert op_rep.pending_count() == 0u64
+    assert op_rep == expected
+    assert op_rep.to_str() == expected.to_str()
+}
+
+// ---------------------------------------------------------------------------
+// Binary codec roundtrip, canonical determinism, and adversarial fuzzing
+// ---------------------------------------------------------------------------
+
+test "codec roundtrip for all CRDT types via Tape" (seed: u64, mut t: std.Tape) {
+    // 1. VClock
+    let vc: VClock = gen_vclock(mut t, 6u64, 12u64)
+    let vc_bytes: Vec<u8> = vc.encode()
+    assert VClock.decode(vc_bytes.view_of())? == vc
+
+    // 2. DotContext
+    let dctx: DotContext = gen_dot_context(mut t, 5u64, 12u64)
+    let dctx_bytes: Vec<u8> = dctx.encode()
+    assert DotContext.decode(dctx_bytes.view_of())? == dctx
+
+    // 3. GCounter
+    let gc: GCounter = gen_gcounter(mut t, 5u64, 10u64)
+    let gc_bytes: Vec<u8> = gc.encode()
+    assert GCounter.decode(gc_bytes.view_of())? == gc
+
+    // 4. PNCounter
+    let pn: PNCounter = gen_pncounter(mut t, 5u64, 10u64)
+    let pn_bytes: Vec<u8> = pn.encode()
+    assert PNCounter.decode(pn_bytes.view_of())? == pn
+
+    // 5. LWWReg<str>
+    let lww: LWWReg<str> = gen_lwwreg_for_actor(mut t, 1u64)
+    let lww_bytes: Vec<u8> = encode_lwwreg_str(lww)
+    assert decode_lwwreg_str(lww_bytes.view_of())? == lww
+
+    // 6. MVReg<str> (with concurrent siblings)
+    let mv1: MVReg<str> = gen_mvreg_for_actor(mut t, 1u64)
+    let mv2: MVReg<str> = gen_mvreg_for_actor(mut t, 2u64)
+    mv1.merge(mv2)
+    let mv_bytes: Vec<u8> = encode_mvreg_str(mv1)
+    assert decode_mvreg_str(mv_bytes.view_of())? == mv1
+
+    // 7. Orswot<str> (including deferred removals)
+    let os1: Orswot<str> = gen_orswot_for_actor(mut t, 1u64)
+    let os2: Orswot<str> = gen_orswot_for_actor(mut t, 2u64)
+    os1.merge(os2)
+    os1.rm("future", RmCtx { clock: VClock.from_dot(Dot.new(99u64, 5u64)) })
+    let os_bytes: Vec<u8> = encode_orswot_str(os1)
+    assert decode_orswot_str(os_bytes.view_of())? == os1
+
+    // 8. RgaText (including tombstones)
+    let r1: RgaText = gen_rga_for_actor(mut t, 1u64)
+    let r2: RgaText = gen_rga_for_actor(mut t, 2u64)
+    r1.merge(r2)
+    let r_bytes: Vec<u8> = r1.encode()
+    assert RgaText.decode(r_bytes.view_of())? == r1
+
+    // 9. Recursive ORMap
+    let om1: ORMap = gen_ormap_for_actor(mut t, 1u64)
+    let om2: ORMap = gen_ormap_for_actor(mut t, 2u64)
+    om1.merge(om2)
+    let om_bytes: Vec<u8> = om1.encode()
+    assert ORMap.decode(om_bytes.view_of())? == om1
+}
+
+test "codec canonical byte-for-byte determinism across merge orders" {
+    let a: Orswot<str> = Orswot.new<str>()
+    let b: Orswot<str> = Orswot.new<str>()
+    a.insert("zebra", 1u64)
+    a.insert("apple", 1u64)
+    b.insert("mango", 2u64)
+    b.insert("apple", 2u64)
+
+    let ab: Orswot<str> = a.clone()
+    ab.merge(b)
+    let ba: Orswot<str> = b.clone()
+    ba.merge(a)
+    assert encode_orswot_str(ab) == encode_orswot_str(ba)
+
+    let ra: RgaText = RgaText.new()
+    let rb: RgaText = RgaText.new()
+    let _ = ra.insert_str(0u64, "foo", 1u64)
+    let _ = rb.insert_str(0u64, "bar", 2u64)
+    let rab: RgaText = ra.clone()
+    rab.merge(rb)
+    let rba: RgaText = rb.clone()
+    rba.merge(ra)
+    assert rab.encode() == rba.encode()
+}
+
+test "codec rejects truncation, trailing bytes, bad tags, overlong varints, huge counts, bad utf8, and deep recursion" {
+    // 1. Truncating every prefix of a valid VClock and RgaText fails cleanly
+    let vc: VClock = VClock.from_dots([Dot.new(1u64, 5u64), Dot.new(200u64, 99999u64)])
+    let vb: Vec<u8> = vc.encode()
+    for cut in 0..vb.len() {
+        let res: Result<VClock, CodecError> = try VClock.decode(vb.view_of()[0..cut])
+        assert res.is_err()
+    }
+    // Trailing garbage byte
+    let vb_extra: Vec<u8> = vb.clone()
+    vb_extra.push(0u8)
+    assert (try VClock.decode(vb_extra.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.TrailingBytes }
+
+    // 2. Wrong version & wrong type tag
+    let bad_ver: Vec<u8> = [99u8, TAG_VCLOCK, 0u8]
+    assert (try VClock.decode(bad_ver.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.BadVersion { got: 99u8 } }
+    assert (try GCounter.decode(vb.view_of())) == Result<GCounter, CodecError>.Err { error: CodecError.BadTag { expected: TAG_GCOUNTER, got: TAG_VCLOCK } }
+
+    // 3. Overlong non-canonical varint [0x80, 0x00] for count=0
+    let overlong: Vec<u8> = [CODEC_VERSION, TAG_VCLOCK, 0x80u8, 0x00u8]
+    assert (try VClock.decode(overlong.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.MalformedVarint }
+
+    // 4. Anti-DoS huge collection count (claims 10_000_000 entries in a 7-byte payload)
+    let huge_count: Vec<u8> = [CODEC_VERSION, TAG_VCLOCK, 0x80u8, 0xADu8, 0xE2u8, 0x04u8]
+    assert (try VClock.decode(huge_count.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.LimitExceeded }
+
+    // 5. Anti-DoS huge string length
+    let huge_str: Vec<u8> = [CODEC_VERSION, TAG_LWWREG_STR, 1u8, 1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8]
+    assert (try decode_lwwreg_str(huge_str.view_of())) == Result<LWWReg<str>, CodecError>.Err { error: CodecError.LimitExceeded }
+
+    // 6. Invalid UTF-8 in LWWReg<str>
+    let bad_utf8: Vec<u8> = [CODEC_VERSION, TAG_LWWREG_STR, 1u8, 1u8, 2u8, 0xFFu8, 0xFEu8]
+    assert (try decode_lwwreg_str(bad_utf8.view_of())) == Result<LWWReg<str>, CodecError>.Err { error: CodecError.InvalidUtf8 }
+
+    // 7. Unsorted actors / zero counter in VClock
+    let unsorted_vc: Vec<u8> = [CODEC_VERSION, TAG_VCLOCK, 2u8, 5u8, 1u8, 2u8, 1u8]
+    assert (try VClock.decode(unsorted_vc.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.InvalidInvariant }
+    let zero_ctr: Vec<u8> = [CODEC_VERSION, TAG_VCLOCK, 1u8, 1u8, 0u8]
+    assert (try VClock.decode(zero_ctr.view_of())) == Result<VClock, CodecError>.Err { error: CodecError.InvalidInvariant }
+
+    // 8. Surrogate scalar U+D800 in RgaText rejected cleanly
+    // header(1,7), clock=1, n_nodes=1, id=(1,1), parent=(0,0), ch=0xD800 (varint: 0x80, 0xB0, 0x03), del=0, p=0, d=0
+    let bad_scalar: Vec<u8> = [CODEC_VERSION, TAG_RGA_TEXT, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0x80u8, 0xB0u8, 0x03u8, 0u8, 0u8, 0u8]
+    assert (try RgaText.decode(bad_scalar.view_of())) == Result<RgaText, CodecError>.Err { error: CodecError.InvalidScalar { code: 0xD800u32 } }
+
+    // 9. Excessive nesting depth in ORMap (> CODEC_MAX_DEPTH = 32) rejected cleanly
+    let deep: Vec<u8> = Vec.new<u8>()
+    deep.push(CODEC_VERSION)
+    deep.push(TAG_ORMAP)
+    for _ in 0u64..35u64 {
+        deep.push(1u8) // clock len 1
+        deep.push(1u8) // actor 1
+        deep.push(1u8) // counter 1
+        deep.push(1u8) // entry count 1
+        deep.push(1u8) // key len 1
+        deep.push(97u8) // "a"
+        deep.push(1u8) // entry clock len 1
+        deep.push(1u8)
+        deep.push(1u8)
+        deep.push(5u8) // VAL_TAG_MAP
+    }
+    assert (try ORMap.decode(deep.view_of())) == Result<ORMap, CodecError>.Err { error: CodecError.LimitExceeded }
+}
+
+test "codec adversarial fuzz never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(64u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        raw.push(t.pick(256u64).to_u8())
+    }
+    let slice: [u8] = raw.view_of()
+
+    let checked: u64 = 0u64
+    let r_vc: Result<VClock, CodecError> = try VClock.decode(slice)
+    if r_vc is .Ok(v) { assert v.encode().view_of() == slice }
+    checked += 1u64
+    let r_dc: Result<DotContext, CodecError> = try DotContext.decode(slice)
+    if r_dc is .Ok(v) { assert v.encode().view_of() == slice }
+    checked += 1u64
+    let r_gc: Result<GCounter, CodecError> = try GCounter.decode(slice)
+    if r_gc is .Ok(v) { assert v.encode().view_of() == slice }
+    checked += 1u64
+    let r_pn: Result<PNCounter, CodecError> = try PNCounter.decode(slice)
+    if r_pn is .Ok(v) { assert v.encode().view_of() == slice }
+    checked += 1u64
+    let r_lw: Result<LWWReg<str>, CodecError> = try decode_lwwreg_str(slice)
+    if r_lw is .Ok(v) { assert encode_lwwreg_str(v).view_of() == slice }
+    checked += 1u64
+    let r_mv: Result<MVReg<str>, CodecError> = try decode_mvreg_str(slice)
+    if r_mv is .Ok(v) { assert encode_mvreg_str(v).view_of() == slice }
+    checked += 1u64
+    let r_os: Result<Orswot<str>, CodecError> = try decode_orswot_str(slice)
+    if r_os is .Ok(v) { assert encode_orswot_str(v).view_of() == slice }
+    checked += 1u64
+    let r_rg: Result<RgaText, CodecError> = try RgaText.decode(slice)
+    if r_rg is .Ok(v) { assert RgaText.decode(v.encode().view_of())? == v }
+    checked += 1u64
+    let r_om: Result<ORMap, CodecError> = try ORMap.decode(slice)
+    if r_om is .Ok(v) { assert v.encode().view_of() == slice }
+    checked += 1u64
+
+    let tags: [u8; 9] = [
+        TAG_VCLOCK, TAG_GCOUNTER, TAG_PNCOUNTER, TAG_LWWREG_STR,
+        TAG_MVREG_STR, TAG_ORSWOT_STR, TAG_RGA_TEXT, TAG_DOT_CONTEXT, TAG_ORMAP,
+    ]
+    for ti in 0u64..9u64 {
+        let tagged: Vec<u8> = Vec.with_capacity<u8>(n + 2u64)
+        tagged.push(CODEC_VERSION)
+        tagged.push(tags[ti])
+        tagged.push_bytes(slice)
+        let tv: [u8] = tagged.view_of()
+        if tags[ti] == TAG_VCLOCK {
+            let res: Result<VClock, CodecError> = try VClock.decode(tv)
+            if res is .Ok(v) { assert v.encode().view_of() == tv }
+        } else if tags[ti] == TAG_GCOUNTER {
+            let res: Result<GCounter, CodecError> = try GCounter.decode(tv)
+            if res is .Ok(v) { assert v.encode().view_of() == tv }
+        } else if tags[ti] == TAG_PNCOUNTER {
+            let res: Result<PNCounter, CodecError> = try PNCounter.decode(tv)
+            if res is .Ok(v) { assert v.encode().view_of() == tv }
+        } else if tags[ti] == TAG_LWWREG_STR {
+            let res: Result<LWWReg<str>, CodecError> = try decode_lwwreg_str(tv)
+            if res is .Ok(v) { assert encode_lwwreg_str(v).view_of() == tv }
+        } else if tags[ti] == TAG_MVREG_STR {
+            let res: Result<MVReg<str>, CodecError> = try decode_mvreg_str(tv)
+            if res is .Ok(v) { assert encode_mvreg_str(v).view_of() == tv }
+        } else if tags[ti] == TAG_ORSWOT_STR {
+            let res: Result<Orswot<str>, CodecError> = try decode_orswot_str(tv)
+            if res is .Ok(v) { assert encode_orswot_str(v).view_of() == tv }
+        } else if tags[ti] == TAG_RGA_TEXT {
+            let res: Result<RgaText, CodecError> = try RgaText.decode(tv)
+            if res is .Ok(v) { assert RgaText.decode(v.encode().view_of())? == v }
+        } else if tags[ti] == TAG_DOT_CONTEXT {
+            let res: Result<DotContext, CodecError> = try DotContext.decode(tv)
+            if res is .Ok(v) { assert v.encode().view_of() == tv }
+        } else {
+            let res: Result<ORMap, CodecError> = try ORMap.decode(tv)
+            if res is .Ok(v) { assert v.encode().view_of() == tv }
+        }
+        checked += 1u64
+    }
+    assert checked == 18u64
+}

@@ -1,0 +1,408 @@
+/// Unit, upstream regression, and Tape property tests for `Dot`, `VClock`,
+/// `DotContext`, `GCounter`, and `PNCounter`.
+namespace crdt
+
+// ---------------------------------------------------------------------------
+// Generators for Tape property testing
+// ---------------------------------------------------------------------------
+
+priv fn gen_vclock(mut t: std.Tape, max_actors: u64, max_ops: u64) -> VClock {
+    let vc: VClock = VClock.new()
+    let n: u64 = t.pick(max_ops + 1u64)
+    for _ in 0..n {
+        let actor: u64 = t.pick(max_actors) + 1u64
+        let counter: u64 = t.pick(32u64)
+        vc.apply(Dot.new(actor, counter))
+    }
+    vc
+}
+
+priv fn gen_dot_context(mut t: std.Tape, max_actors: u64, max_ops: u64) -> DotContext {
+    let ctx: DotContext = DotContext.new()
+    let n: u64 = t.pick(max_ops + 1u64)
+    for _ in 0..n {
+        let actor: u64 = t.pick(max_actors) + 1u64
+        let counter: u64 = t.pick(12u64)
+        ctx.insert(Dot.new(actor, counter))
+    }
+    ctx
+}
+
+priv fn gen_gcounter(mut t: std.Tape, max_actors: u64, max_ops: u64) -> GCounter {
+    let g: GCounter = GCounter.new()
+    let n: u64 = t.pick(max_ops + 1u64)
+    for _ in 0..n {
+        let actor: u64 = t.pick(max_actors) + 1u64
+        let delta: u64 = t.pick(50u64)
+        let _ = g.inc(actor, delta)
+    }
+    g
+}
+
+priv fn gen_pncounter(mut t: std.Tape, max_actors: u64, max_ops: u64) -> PNCounter {
+    let c: PNCounter = PNCounter.new()
+    let n: u64 = t.pick(max_ops + 1u64)
+    for _ in 0..n {
+        let actor: u64 = t.pick(max_actors) + 1u64
+        let delta: u64 = t.pick(50u64)
+        if t.pick(2u64) == 0u64 {
+            let _ = c.inc(actor, delta)
+        } else {
+            let _ = c.dec(actor, delta)
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Upstream rust-crdt VClock & Dot regressions
+// ---------------------------------------------------------------------------
+
+test "vclock reset_remove matches rust-crdt" {
+    let a: VClock = VClock.from_dots([Dot.new(1u64, 4u64), Dot.new(2u64, 3u64), Dot.new(5u64, 9u64)])
+    let b: VClock = VClock.from_dots([Dot.new(1u64, 5u64), Dot.new(2u64, 3u64), Dot.new(5u64, 8u64)])
+    let expected: VClock = VClock.from_dot(Dot.new(5u64, 9u64))
+    a.reset_remove(b)
+    assert a == expected
+}
+
+test "vclock merge disjoint and overlapping actors" {
+    let a: VClock = VClock.from_dots([Dot.new(1u64, 1u64), Dot.new(4u64, 4u64)])
+    let b: VClock = VClock.from_dots([Dot.new(3u64, 3u64), Dot.new(4u64, 3u64)])
+    a.merge(b)
+    let expected: VClock = VClock.from_dots([Dot.new(1u64, 1u64), Dot.new(3u64, 3u64), Dot.new(4u64, 4u64)])
+    assert a == expected
+
+    // Less left
+    let l1: VClock = VClock.from_dot(Dot.new(5u64, 5u64))
+    let r1: VClock = VClock.from_dots([Dot.new(6u64, 6u64), Dot.new(7u64, 7u64)])
+    l1.merge(r1)
+    assert l1.get(5u64) == 5u64
+    assert l1.get(6u64) == 6u64
+    assert l1.get(7u64) == 7u64
+
+    // Less right
+    let l2: VClock = VClock.from_dots([Dot.new(6u64, 6u64), Dot.new(7u64, 7u64)])
+    let r2: VClock = VClock.from_dot(Dot.new(5u64, 5u64))
+    l2.merge(r2)
+    assert l2 == l1
+}
+
+test "vclock ordering and concurrency sequence" {
+    assert VClock.new() == VClock.new()
+    let act_a: u64 = actor_id("A")
+    let act_b: u64 = actor_id("B")
+    let a: VClock = VClock.new()
+    let b: VClock = VClock.new()
+
+    a.apply(Dot.new(act_a, 1u64))
+    a.apply(Dot.new(act_a, 2u64))
+    a.apply(Dot.new(act_a, 0u64))
+    b.apply(Dot.new(act_a, 1u64))
+
+    assert a.dominates(b)
+    assert b.partial_cmp(a) is ClockOrder.Less
+    assert a != b
+
+    b.apply(Dot.new(act_a, 3u64))
+    assert b.dominates(a)
+    assert a.partial_cmp(b) is ClockOrder.Less
+
+    a.apply(Dot.new(act_b, 1u64))
+    assert a.is_concurrent(b)
+    assert b.is_concurrent(a)
+    assert !a.dominates(b)
+    assert !b.dominates(a)
+
+    a.apply(Dot.new(act_a, 3u64))
+    assert a.dominates(b)
+    assert a.descends(b)
+
+    b.apply(Dot.new(act_b, 2u64))
+    assert b.dominates(a)
+
+    a.apply(Dot.new(act_b, 2u64))
+    assert a == b
+    assert a.partial_cmp(b) is ClockOrder.Equal
+    assert a.descends(b)
+    assert !a.dominates(b)
+}
+
+test "vclock validate_op reports missing DotRange" {
+    let vc: VClock = VClock.from_dot(Dot.new(10u64, 2u64))
+    let ok_next: Result<(), DotRange> = try vc.validate_op(Dot.new(10u64, 3u64))
+    assert ok_next.is_ok()
+    let ok_old: Result<(), DotRange> = try vc.validate_op(Dot.new(10u64, 1u64))
+    assert ok_old.is_ok()
+
+    let gap: Result<(), DotRange> = try vc.validate_op(Dot.new(10u64, 7u64))
+    assert gap == Result<(), DotRange>.Err { error: DotRange { actor: 10u64, start: 3u64, end: 7u64 } }
+}
+
+test "vclock glb and intersection" {
+    let c: VClock = VClock.from_dots([Dot.new(23u64, 6u64), Dot.new(89u64, 14u64)])
+    let c2: VClock = c.clone()
+    c.glb(c2)
+    assert c == c2
+
+    c.apply(Dot.new(43u64, 1u64))
+    assert c.get(43u64) == 1u64
+    c.glb(c2)
+    assert c.get(43u64) == 0u64
+    assert c == c2
+
+    let x: VClock = VClock.from_dots([Dot.new(1u64, 3u64), Dot.new(2u64, 5u64), Dot.new(3u64, 1u64)])
+    let y: VClock = VClock.from_dots([Dot.new(1u64, 3u64), Dot.new(2u64, 4u64), Dot.new(4u64, 9u64)])
+    assert VClock.intersection(x, y) == VClock.from_dot(Dot.new(1u64, 3u64))
+}
+
+test "vclock semilattice laws and reset_remove invariants" (seed: u64, mut t: std.Tape) {
+    let a: VClock = gen_vclock(mut t, 6u64, 10u64)
+    let b: VClock = gen_vclock(mut t, 6u64, 10u64)
+    let c: VClock = gen_vclock(mut t, 6u64, 10u64)
+
+    // Idempotency: a ^ a == a
+    let idem: VClock = a.clone()
+    idem.merge(a)
+    assert idem == a
+
+    // Commutativity: a ^ b == b ^ a
+    let ab: VClock = a.clone()
+    ab.merge(b)
+    let ba: VClock = b.clone()
+    ba.merge(a)
+    assert ab == ba
+
+    // Associativity: (a ^ b) ^ c == a ^ (b ^ c)
+    let lhs: VClock = ab.clone()
+    lhs.merge(c)
+    let bc: VClock = b.clone()
+    bc.merge(c)
+    let rhs: VClock = a.clone()
+    rhs.merge(bc)
+    assert lhs == rhs
+
+    // GLB commutativity and idempotency
+    let ga: VClock = a.clone()
+    ga.glb(b)
+    let gb: VClock = b.clone()
+    gb.glb(a)
+    assert ga == gb
+    let gs: VClock = a.clone()
+    gs.glb(a)
+    assert gs == a
+
+    // reset_remove self is empty; reset_remove empty is nop
+    let sub_empty: VClock = a.clone()
+    sub_empty.reset_remove(VClock.new())
+    assert sub_empty == a
+    let sub_self: VClock = a.clone()
+    sub_self.reset_remove(a)
+    assert sub_self.is_empty()
+
+    // reset_remove empty iff b descends a
+    let diff: VClock = a.clone_without(b)
+    assert diff.is_empty() == b.descends(a)
+}
+
+// ---------------------------------------------------------------------------
+// DotContext tests (out-of-order cloud + automatic compaction)
+// ---------------------------------------------------------------------------
+
+test "dot_context out of order insertion and automatic compaction" {
+    let ctx: DotContext = DotContext.new()
+    ctx.insert(Dot.new(1u64, 3u64))
+    ctx.insert(Dot.new(1u64, 4u64))
+    ctx.insert(Dot.new(1u64, 2u64))
+    assert ctx.clock().get(1u64) == 0u64
+    assert ctx.cloud().len == 3u64
+    assert ctx.contains(Dot.new(1u64, 3u64))
+    assert !ctx.contains(Dot.new(1u64, 1u64))
+
+    // Filling the gap (1, 1) compacts 1..=4 straight into the VClock!
+    let d1: Dot = ctx.next_dot(1u64)
+    assert d1 == Dot.new(1u64, 1u64)
+    assert ctx.clock().get(1u64) == 4u64
+    assert ctx.cloud().len == 0u64
+    assert ctx.contains(Dot.new(1u64, 1u64))
+    assert ctx.contains(Dot.new(1u64, 4u64))
+    assert !ctx.contains(Dot.new(1u64, 5u64))
+}
+
+test "dot_context semilattice laws" (seed: u64, mut t: std.Tape) {
+    let a: DotContext = gen_dot_context(mut t, 5u64, 12u64)
+    let b: DotContext = gen_dot_context(mut t, 5u64, 12u64)
+    let c: DotContext = gen_dot_context(mut t, 5u64, 12u64)
+
+    let idem: DotContext = a.clone()
+    idem.merge(a)
+    assert idem == a
+
+    let ab: DotContext = a.clone()
+    ab.merge(b)
+    let ba: DotContext = b.clone()
+    ba.merge(a)
+    assert ab == ba
+
+    let lhs: DotContext = ab.clone()
+    lhs.merge(c)
+    let bc: DotContext = b.clone()
+    bc.merge(c)
+    let rhs: DotContext = a.clone()
+    rhs.merge(bc)
+    assert lhs == rhs
+}
+
+// ---------------------------------------------------------------------------
+// GCounter & PNCounter unit, overflow/128-bit precision, delta, and Tape tests
+// ---------------------------------------------------------------------------
+
+test "gcounter basic, delta sync, and overflow handling" {
+    let a: GCounter = GCounter.new()
+    let b: GCounter = GCounter.new()
+    let _ = a.inc_one(1u64)
+    let _ = b.inc_one(2u64)
+    assert a.read() == 1u64
+    assert b.read() == 1u64
+    assert a != b
+
+    let _ = a.inc(1u64, 4u64)
+    assert a.read() == 5u64
+
+    // Delta sync from a to b
+    let d: GCounter = a.delta(b.clock())
+    assert d.actor_value(1u64) == 5u64
+    assert d.actor_value(2u64) == 0u64
+    b.merge(d)
+    assert b.read() == 6u64
+
+    // Saturation vs checked_read beyond u64.MAX
+    let huge: GCounter = GCounter.new()
+    let _ = huge.inc(1u64, std.u64.MAX)
+    let _ = huge.inc(2u64, 10u64)
+    assert huge.read() == std.u64.MAX
+    let checked: Result<u64, std.Overflow> = try huge.checked_read()
+    assert checked.is_err()
+}
+
+test "pncounter basic, negative, and 128-bit precision cancellation" {
+    let c: PNCounter = PNCounter.new()
+    assert c.read() == 0i64
+    let _ = c.inc(1u64, 1u64)
+    let _ = c.inc(1u64, 1u64)
+    let _ = c.dec(1u64, 1u64)
+    let _ = c.inc(1u64, 1u64)
+    assert c.read() == 2i64
+
+    let _ = c.dec(2u64, 10u64)
+    assert c.read() == -8i64
+
+    // 128-bit exact cancellation when both pos and neg exceed u64.MAX!
+    let big: PNCounter = PNCounter.new()
+    let _ = big.inc(1u64, std.u64.MAX)
+    let _ = big.inc(2u64, std.u64.MAX)
+    let _ = big.dec(1u64, std.u64.MAX)
+    let _ = big.dec(2u64, std.u64.MAX)
+    let _ = big.dec(3u64, 7u64)
+    assert big.read() == -7i64
+    assert big.checked_read()? == -7i64
+
+    // Exact i64.MIN boundary
+    let min_c: PNCounter = PNCounter.new()
+    let _ = min_c.dec(1u64, 9223372036854775808u64)
+    assert min_c.read() == std.i64.MIN
+    assert min_c.checked_read()? == std.i64.MIN
+
+    // Clamping past i64.MIN and i64.MAX never traps
+    let _ = min_c.dec(2u64, 100u64)
+    assert min_c.read() == std.i64.MIN
+    let over_neg: Result<i64, std.Overflow> = try min_c.checked_read()
+    assert over_neg.is_err()
+}
+
+test "gcounter and pncounter semilattice laws and delta convergence" (seed: u64, mut t: std.Tape) {
+    let ga: GCounter = gen_gcounter(mut t, 5u64, 10u64)
+    let gb: GCounter = gen_gcounter(mut t, 5u64, 10u64)
+    let gc: GCounter = gen_gcounter(mut t, 5u64, 10u64)
+
+    let g_idem: GCounter = ga.clone()
+    g_idem.merge(ga)
+    assert g_idem == ga
+
+    let gab: GCounter = ga.clone()
+    gab.merge(gb)
+    let gba: GCounter = gb.clone()
+    gba.merge(ga)
+    assert gab == gba
+
+    let glhs: GCounter = gab.clone()
+    glhs.merge(gc)
+    let gbc: GCounter = gb.clone()
+    gbc.merge(gc)
+    let grhs: GCounter = ga.clone()
+    grhs.merge(gbc)
+    assert glhs == grhs
+
+    // Delta merge equals full merge
+    let g_delta: GCounter = ga.clone()
+    g_delta.merge(gb.delta(ga.clock()))
+    assert g_delta == gab
+
+    let pa: PNCounter = gen_pncounter(mut t, 5u64, 10u64)
+    let pb: PNCounter = gen_pncounter(mut t, 5u64, 10u64)
+    let pc: PNCounter = gen_pncounter(mut t, 5u64, 10u64)
+
+    let p_idem: PNCounter = pa.clone()
+    p_idem.merge(pa)
+    assert p_idem == pa
+
+    let pab: PNCounter = pa.clone()
+    pab.merge(pb)
+    let pba: PNCounter = pb.clone()
+    pba.merge(pa)
+    assert pab == pba
+
+    let plhs: PNCounter = pab.clone()
+    plhs.merge(pc)
+    let pbc: PNCounter = pb.clone()
+    pbc.merge(pc)
+    let prhs: PNCounter = pa.clone()
+    prhs.merge(pbc)
+    assert plhs == prhs
+
+    // Delta merge equals full merge
+    let p_delta: PNCounter = pa.clone()
+    p_delta.merge(pb.delta_from(pa))
+    assert p_delta == pab
+}
+
+test "pncounter 4-replica partition gossip convergence" (seed: u64, mut t: std.Tape) {
+    let nodes: Vec<PNCounter> = [PNCounter.new(), PNCounter.new(), PNCounter.new(), PNCounter.new()]
+    let steps: u64 = t.pick(25u64) + 5u64
+    for _ in 0..steps {
+        let who: u64 = t.pick(4u64)
+        let action: u64 = t.pick(3u64)
+        if action == 0u64 {
+            let delta: u64 = t.pick(20u64)
+            let _ = nodes[who].inc(who + 1u64, delta)
+        } else if action == 1u64 {
+            let delta: u64 = t.pick(20u64)
+            let _ = nodes[who].dec(who + 1u64, delta)
+        } else {
+            let peer: u64 = t.pick(4u64)
+            let snap: PNCounter = nodes[peer].clone()
+            nodes[who].merge(snap)
+        }
+    }
+    // Heal partition: all-to-all in arbitrary order
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            let snap: PNCounter = nodes[j].clone()
+            nodes[i].merge(snap)
+        }
+    }
+    for i in 1u64..4u64 {
+        assert nodes[i] == nodes[0u64]
+        assert nodes[i].read() == nodes[0u64].read()
+    }
+}

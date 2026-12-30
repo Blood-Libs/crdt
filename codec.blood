@@ -1,0 +1,750 @@
+/// Deterministic, zero-dependency binary wire codec for CRDT states (`caps: []`).
+///
+/// Format:
+/// - 2-byte header: `[CODEC_VERSION (0x01), type_tag]`
+/// - Canonical LEB128 unsigned varints (strictly rejecting overlong encodings and >64-bit overflows)
+/// - Length-prefixed UTF-8 strings validated with `std.text.from_utf8_slice`
+/// - Strict invariant validation (sorted distinct keys/actors, positive counters, valid Unicode
+///   scalars, no duplicate RGA OpIds, no trailing bytes)
+/// - Anti-DoS guards (`CODEC_MAX_COLLECTION_LEN`, `CODEC_MAX_STR_BYTES`, `CODEC_MAX_DEPTH`,
+///   and remaining-byte checks before every pre-allocation).
+namespace crdt
+
+/// Current wire format version byte.
+pub const CODEC_VERSION: u8 = 1u8
+
+/// Wire type tags.
+pub const TAG_VCLOCK: u8 = 1u8
+pub const TAG_GCOUNTER: u8 = 2u8
+pub const TAG_PNCOUNTER: u8 = 3u8
+pub const TAG_LWWREG_STR: u8 = 4u8
+pub const TAG_MVREG_STR: u8 = 5u8
+pub const TAG_ORSWOT_STR: u8 = 6u8
+pub const TAG_RGA_TEXT: u8 = 7u8
+pub const TAG_DOT_CONTEXT: u8 = 8u8
+pub const TAG_ORMAP: u8 = 9u8
+
+/// Anti-DoS upper bounds enforced on every decode.
+pub const CODEC_MAX_COLLECTION_LEN: u64 = 1_048_576u64
+pub const CODEC_MAX_STR_BYTES: u64 = 16_777_216u64
+pub const CODEC_MAX_DEPTH: u64 = 32u64
+
+/// Nested `CrdtVal` discriminant tags inside `ORMap`.
+priv const VAL_TAG_REG: u8 = 1u8
+priv const VAL_TAG_COUNTER: u8 = 2u8
+priv const VAL_TAG_GCOUNTER: u8 = 3u8
+priv const VAL_TAG_SET: u8 = 4u8
+priv const VAL_TAG_MAP: u8 = 5u8
+
+/// Structured decoding failure (never traps on arbitrary untrusted byte input).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum CodecError {
+    UnexpectedEof,
+    BadVersion { got: u8 },
+    BadTag { expected: u8, got: u8 },
+    MalformedVarint,
+    InvalidUtf8,
+    InvalidScalar { code: u32 },
+    InvalidBool { got: u8 },
+    InvalidInvariant,
+    LimitExceeded,
+    TrailingBytes,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level canonical varint & string primitives
+// ---------------------------------------------------------------------------
+
+/// Writes a canonical unsigned LEB128 varint (1..=10 bytes).
+priv fn write_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    loop {
+        let low: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(low)
+            break
+        } else {
+            out.push(low | 0x80u8)
+        }
+    }
+}
+
+/// Reads a canonical unsigned LEB128 varint, rejecting truncation, >64-bit overflow,
+/// and non-canonical overlong trailing-zero encodings.
+priv fn read_varint(mut r: std.bytes.Reader) -> u64 fails { CodecError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    for idx in 0u64..10u64 {
+        let b: u8 = match r.u8() {
+            .Some(v) => v,
+            .None => fail CodecError.UnexpectedEof,
+        }
+        if idx == 9u64 {
+            // 10th byte may carry only bit 63 (`0x01`); `0x00` is overlong and `>= 0x02` overflows.
+            if b == 1u8 {
+                return acc | (1u64 << 63u64)
+            }
+            fail CodecError.MalformedVarint
+        }
+        let payload: u64 = (b & 0x7Fu8).to_u64()
+        if (b & 0x80u8) == 0u8 {
+            if idx > 0u64 && payload == 0u64 {
+                fail CodecError.MalformedVarint
+            }
+            return acc | (payload << shift)
+        }
+        acc = acc | (payload << shift)
+        shift += 7u64
+    }
+    fail CodecError.MalformedVarint
+}
+
+/// Writes the 2-byte `[CODEC_VERSION, tag]` header.
+@inline
+priv fn write_header(mut out: Vec<u8>, tag: u8) {
+    out.push(CODEC_VERSION)
+    out.push(tag)
+}
+
+/// Reads and validates the 2-byte `[CODEC_VERSION, expected_tag]` header.
+priv fn read_header(mut r: std.bytes.Reader, expected_tag: u8) fails { CodecError } {
+    let ver: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if ver != CODEC_VERSION {
+        fail CodecError.BadVersion { got: ver }
+    }
+    let tag: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if tag != expected_tag {
+        fail CodecError.BadTag { expected: expected_tag, got: tag }
+    }
+}
+
+/// Ensures zero unread bytes remain at the end of a top-level decode.
+@inline
+priv fn check_eof(r: std.bytes.Reader) fails { CodecError } {
+    if !r.is_empty() {
+        fail CodecError.TrailingBytes
+    }
+}
+
+/// Reads a bounded collection count, validating against both `CODEC_MAX_COLLECTION_LEN`
+/// and `r.remaining()` (with `min_entry_bytes` >= 1) BEFORE any `Vec.with_capacity`.
+priv fn read_count(mut r: std.bytes.Reader, min_entry_bytes: u64) -> u64 fails { CodecError } {
+    let n: u64 = read_varint(mut r)?
+    if n > CODEC_MAX_COLLECTION_LEN {
+        fail CodecError.LimitExceeded
+    }
+    let rem: u64 = r.remaining()
+    let max_possible: u64 = if min_entry_bytes > 1u64 { rem / min_entry_bytes } else { rem }
+    if n > max_possible {
+        fail CodecError.UnexpectedEof
+    }
+    n
+}
+
+/// Writes a length-prefixed UTF-8 string.
+priv fn write_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    write_varint(mut out, bs.len)
+    out.push_bytes(bs)
+}
+
+/// Reads and UTF-8 validates a length-prefixed string with anti-DoS bounds.
+priv fn read_str(mut r: std.bytes.Reader) -> str fails { CodecError } {
+    let len: u64 = read_varint(mut r)?
+    if len > CODEC_MAX_STR_BYTES {
+        fail CodecError.LimitExceeded
+    }
+    let slice: [u8] = match r.take(len) {
+        .Some(s) => s,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        Malformed { at: _ } => fail CodecError.InvalidUtf8
+    }
+}
+
+/// Reads a canonical boolean byte (`0` or `1`).
+priv fn read_bool(mut r: std.bytes.Reader) -> bool fails { CodecError } {
+    let b: u8 = match r.u8() {
+        .Some(v) => v,
+        .None => fail CodecError.UnexpectedEof,
+    }
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail CodecError.InvalidBool { got: b }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal body encoders / decoders (reusable by composite CRDTs)
+// ---------------------------------------------------------------------------
+
+priv fn write_vclock_body(mut out: Vec<u8>, c: VClock) {
+    let ds: [Dot] = c.dots()
+    write_varint(mut out, ds.len)
+    for i in 0..ds.len {
+        write_varint(mut out, ds[i].actor)
+        write_varint(mut out, ds[i].counter)
+    }
+}
+
+priv fn read_vclock_body(mut r: std.bytes.Reader) -> VClock fails { CodecError } {
+    let n: u64 = read_count(mut r, 2u64)?
+    let dots: Vec<Dot> = Vec.with_capacity<Dot>(n)
+    let has_prev: bool = false
+    let prev_actor: u64 = 0u64
+    for _ in 0..n {
+        let actor: u64 = read_varint(mut r)?
+        let counter: u64 = read_varint(mut r)?
+        if counter == 0u64 {
+            fail CodecError.InvalidInvariant
+        }
+        if has_prev && actor <= prev_actor {
+            fail CodecError.InvalidInvariant
+        }
+        dots.push(Dot { actor, counter })
+        has_prev = true
+        prev_actor = actor
+    }
+    vclock_from_sorted(move dots)
+}
+
+priv fn write_mvreg_str_body(mut out: Vec<u8>, reg: MVReg<str>) {
+    let es: [MvEntry<str>] = reg.entries()
+    write_varint(mut out, es.len)
+    for i in 0..es.len {
+        write_vclock_body(mut out, es[i].clock)
+        write_str(mut out, es[i].val)
+    }
+}
+
+priv fn read_mvreg_str_body(mut r: std.bytes.Reader) -> MVReg<str> fails { CodecError } {
+    let n: u64 = read_count(mut r, 2u64)?
+    let entries: Vec<MvEntry<str>> = Vec.with_capacity<MvEntry<str>>(n)
+    for i in 0..n {
+        let clock: VClock = read_vclock_body(mut r)?
+        if clock.is_empty() {
+            fail CodecError.InvalidInvariant
+        }
+        let val: str = read_str(mut r)?
+        if i > 0u64 {
+            if !(VClock.lex_cmp(entries[i - 1u64].clock, clock) is std.Ordering.Less) {
+                fail CodecError.InvalidInvariant
+            }
+        }
+        entries.push(MvEntry { clock: move clock, val: move val })
+    }
+    mvreg_from_sorted<str>(move entries)
+}
+
+priv fn write_orswot_str_body(mut out: Vec<u8>, s: Orswot<str>) {
+    write_vclock_body(mut out, s.clock_view())
+    write_varint(mut out, s.len())
+    orswot_for_each_entry<str>(s, { (elem: str, vc: VClock) -> () =>
+        write_str(mut out, elem)
+        write_vclock_body(mut out, vc)
+    })
+    write_varint(mut out, s.deferred_len())
+    orswot_for_each_deferred<str>(s, { (vc: VClock, members: std.BTreeSet<str>) -> () =>
+        write_vclock_body(mut out, vc)
+        write_varint(mut out, members.len())
+        members.for_each { m =>
+            write_str(mut out, m)
+        }
+    })
+}
+
+priv fn read_orswot_str_body(mut r: std.bytes.Reader) -> Orswot<str> fails { CodecError } {
+    let clock: VClock = read_vclock_body(mut r)?
+
+    let entry_count: u64 = read_count(mut r, 2u64)?
+    let entries: std.BTreeMap<str, VClock> = std.BTreeMap.new<str, VClock>()
+    let has_prev_key: bool = false
+    let prev_key: str = ""
+    for _ in 0..entry_count {
+        let elem: str = read_str(mut r)?
+        let vc: VClock = read_vclock_body(mut r)?
+        if vc.is_empty() {
+            fail CodecError.InvalidInvariant
+        }
+        if has_prev_key && !(prev_key < elem) {
+            fail CodecError.InvalidInvariant
+        }
+        prev_key = elem.clone()
+        has_prev_key = true
+        entries.insert(move elem, move vc)
+    }
+
+    let def_count: u64 = read_count(mut r, 2u64)?
+    let deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>> = std.BTreeMap.new<ClockKey, std.BTreeSet<str>>()
+    let has_prev_ck: bool = false
+    let prev_ck: VClock = VClock.new()
+    for _ in 0..def_count {
+        let dclock: VClock = read_vclock_body(mut r)?
+        if dclock.is_empty() {
+            fail CodecError.InvalidInvariant
+        }
+        if has_prev_ck && !(VClock.lex_cmp(prev_ck, dclock) is std.Ordering.Less) {
+            fail CodecError.InvalidInvariant
+        }
+        let mcount: u64 = read_count(mut r, 1u64)?
+        if mcount == 0u64 {
+            fail CodecError.InvalidInvariant
+        }
+        let members: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let has_pm: bool = false
+        let prev_m: str = ""
+        for _ in 0..mcount {
+            let m: str = read_str(mut r)?
+            if has_pm && !(prev_m < m) {
+                fail CodecError.InvalidInvariant
+            }
+            prev_m = m.clone()
+            has_pm = true
+            let _ = members.insert(move m)
+        }
+        prev_ck = dclock.clone()
+        has_prev_ck = true
+        deferred.insert(ClockKey { clock: move dclock }, move members)
+    }
+
+    orswot_from_parts<str>(move clock, move entries, move deferred)
+}
+
+priv fn write_rga_node(mut out: Vec<u8>, node: RgaNode) {
+    write_varint(mut out, node.id.counter)
+    write_varint(mut out, node.id.actor)
+    write_varint(mut out, node.parent.counter)
+    write_varint(mut out, node.parent.actor)
+    write_varint(mut out, node.ch.to_u64())
+    out.push(if node.deleted { 1u8 } else { 0u8 })
+}
+
+priv fn read_rga_node(mut r: std.bytes.Reader) -> RgaNode fails { CodecError } {
+    let id_counter: u64 = read_varint(mut r)?
+    let id_actor: u64 = read_varint(mut r)?
+    let parent_counter: u64 = read_varint(mut r)?
+    let parent_actor: u64 = read_varint(mut r)?
+    let ch_u64: u64 = read_varint(mut r)?
+    let deleted: bool = read_bool(mut r)?
+    if id_counter == 0u64 {
+        fail CodecError.InvalidInvariant
+    }
+    if ch_u64 > 0x10FFFFu64 {
+        fail CodecError.InvalidScalar { code: 0xFFFF_FFFFu32 }
+    }
+    let ch: u32 = ch_u64.to_u32()
+    if !rga_is_valid_scalar(ch) {
+        fail CodecError.InvalidScalar { code: ch }
+    }
+    RgaNode {
+        id: OpId { counter: id_counter, actor: id_actor },
+        parent: OpId { counter: parent_counter, actor: parent_actor },
+        ch,
+        deleted,
+    }
+}
+
+priv fn write_ormap_body(mut out: Vec<u8>, m: ORMap) {
+    write_vclock_body(mut out, m.clock_view())
+    let entries: Vec<(TypedKey, ORMapEntry)> = ormap_entries_cloned(m)
+    write_varint(mut out, entries.len())
+    for pair in move entries {
+        let (tk, entry): (TypedKey, ORMapEntry) = move pair
+        write_str(mut out, tk.key)
+        write_vclock_body(mut out, entry.clock)
+        match entry.val {
+            CrdtVal.Reg { reg } => {
+                out.push(VAL_TAG_REG)
+                write_mvreg_str_body(mut out, reg)
+            }
+            CrdtVal.Counter { counter } => {
+                out.push(VAL_TAG_COUNTER)
+                write_vclock_body(mut out, counter.pos_view().clock_view())
+                write_vclock_body(mut out, counter.neg_view().clock_view())
+            }
+            CrdtVal.GCounter { counter } => {
+                out.push(VAL_TAG_GCOUNTER)
+                write_vclock_body(mut out, counter.clock_view())
+            }
+            CrdtVal.Set { set } => {
+                out.push(VAL_TAG_SET)
+                write_orswot_str_body(mut out, set)
+            }
+            CrdtVal.Map { map } => {
+                out.push(VAL_TAG_MAP)
+                write_ormap_body(mut out, map.view())
+            }
+        }
+    }
+    let defs: Vec<(ClockKey, std.BTreeSet<str>)> = ormap_deferred_cloned(m)
+    write_varint(mut out, defs.len())
+    for pair in move defs {
+        let (ck, keys): (ClockKey, std.BTreeSet<str>) = move pair
+        write_vclock_body(mut out, ck.clock)
+        let ks: Vec<str> = keys.to_vec_cloned()
+        write_varint(mut out, ks.len())
+        for i in 0..ks.len() {
+            write_str(mut out, ks[i])
+        }
+    }
+}
+
+priv fn read_ormap_body(mut r: std.bytes.Reader, depth: u64) -> ORMap fails { CodecError } {
+    if depth > CODEC_MAX_DEPTH {
+        fail CodecError.LimitExceeded
+    }
+    let clock: VClock = read_vclock_body(mut r)?
+
+    let entry_count: u64 = read_count(mut r, 3u64)?
+    let entries: std.BTreeMap<TypedKey, ORMapEntry> = std.BTreeMap.new<TypedKey, ORMapEntry>()
+    let has_prev_tk: bool = false
+    let prev_tk: TypedKey = ormap_typed_key("", 0u8)
+    for _ in 0..entry_count {
+        let key: str = read_str(mut r)?
+        let ec: VClock = read_vclock_body(mut r)?
+        if ec.is_empty() {
+            fail CodecError.InvalidInvariant
+        }
+        let vtag: u8 = match r.u8() {
+            .Some(v) => v,
+            .None => fail CodecError.UnexpectedEof,
+        }
+        let (kind, val): (u8, CrdtVal) = if vtag == VAL_TAG_REG {
+            (KIND_REG, CrdtVal.Reg { reg: read_mvreg_str_body(mut r)? })
+        } else if vtag == VAL_TAG_COUNTER {
+            let pos: VClock = read_vclock_body(mut r)?
+            let neg: VClock = read_vclock_body(mut r)?
+            (KIND_COUNTER, CrdtVal.Counter { counter: pncounter_from_parts(gcounter_from_vclock(move pos), gcounter_from_vclock(move neg)) })
+        } else if vtag == VAL_TAG_GCOUNTER {
+            let gc: VClock = read_vclock_body(mut r)?
+            (KIND_GCOUNTER, CrdtVal.GCounter { counter: gcounter_from_vclock(move gc) })
+        } else if vtag == VAL_TAG_SET {
+            (KIND_SET, CrdtVal.Set { set: read_orswot_str_body(mut r)? })
+        } else if vtag == VAL_TAG_MAP {
+            let inner: ORMap = read_ormap_body(mut r, depth + 1u64)?
+            (KIND_MAP, CrdtVal.Map { map: Box.new(move inner) })
+        } else {
+            fail CodecError.InvalidInvariant
+        }
+        let tk: TypedKey = ormap_typed_key(move key, kind)
+        if has_prev_tk && !(prev_tk < tk) {
+            fail CodecError.InvalidInvariant
+        }
+        prev_tk = tk.clone()
+        has_prev_tk = true
+        entries.insert(move tk, ormap_entry_new(move ec, move val))
+    }
+
+    let def_count: u64 = read_count(mut r, 2u64)?
+    let deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>> = std.BTreeMap.new<ClockKey, std.BTreeSet<str>>()
+    let has_prev_ck: bool = false
+    let prev_ck: VClock = VClock.new()
+    for _ in 0..def_count {
+        let dclock: VClock = read_vclock_body(mut r)?
+        if dclock.is_empty() {
+            fail CodecError.InvalidInvariant
+        }
+        if has_prev_ck && !(VClock.lex_cmp(prev_ck, dclock) is std.Ordering.Less) {
+            fail CodecError.InvalidInvariant
+        }
+        let kcount: u64 = read_count(mut r, 1u64)?
+        if kcount == 0u64 {
+            fail CodecError.InvalidInvariant
+        }
+        let keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let has_pk: bool = false
+        let prev_k: str = ""
+        for _ in 0..kcount {
+            let k: str = read_str(mut r)?
+            if has_pk && !(prev_k < k) {
+                fail CodecError.InvalidInvariant
+            }
+            prev_k = k.clone()
+            has_pk = true
+            let _ = keys.insert(move k)
+        }
+        prev_ck = dclock.clone()
+        has_prev_ck = true
+        deferred.insert(ClockKey { clock: move dclock }, move keys)
+    }
+
+    ormap_from_parts(move clock, move entries, move deferred)
+}
+
+// ---------------------------------------------------------------------------
+// Public top-level encode / decode APIs
+// ---------------------------------------------------------------------------
+
+/// Encodes a `VClock` into a deterministic binary byte vector.
+pub fn VClock.encode(c: VClock) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(2u64 + (c.len() * 4u64))
+    write_header(mut out, TAG_VCLOCK)
+    write_vclock_body(mut out, c)
+    out
+}
+
+/// Decodes a `VClock` with strict canonical invariant and EOF validation.
+pub fn VClock.decode(bytes: [u8]) -> VClock fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_VCLOCK)?
+    let out: VClock = read_vclock_body(mut r)?
+    check_eof(r)?
+    out
+}
+
+/// Encodes a `DotContext` (`clock` + sorted `cloud`) into a deterministic binary byte vector.
+pub fn DotContext.encode(ctx: DotContext) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_DOT_CONTEXT)
+    write_vclock_body(mut out, ctx.clock())
+    let cloud: [Dot] = ctx.cloud()
+    write_varint(mut out, cloud.len)
+    for i in 0..cloud.len {
+        write_varint(mut out, cloud[i].actor)
+        write_varint(mut out, cloud[i].counter)
+    }
+    out
+}
+
+/// Decodes a `DotContext` with strict canonical cloud & compaction invariant validation.
+pub fn DotContext.decode(bytes: [u8]) -> DotContext fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_DOT_CONTEXT)?
+    let clock: VClock = read_vclock_body(mut r)?
+    let n: u64 = read_count(mut r, 2u64)?
+    let cloud: Vec<Dot> = Vec.with_capacity<Dot>(n)
+    let has_prev: bool = false
+    let prev: Dot = Dot { actor: 0u64, counter: 0u64 }
+    for _ in 0..n {
+        let actor: u64 = read_varint(mut r)?
+        let counter: u64 = read_varint(mut r)?
+        if counter == 0u64 {
+            fail CodecError.InvalidInvariant
+        }
+        let d: Dot = Dot { actor, counter }
+        if has_prev && !(prev < d) {
+            fail CodecError.InvalidInvariant
+        }
+        let cur: u64 = clock.get(actor)
+        if counter <= cur || (cur < std.u64.MAX && counter == cur + 1u64) {
+            fail CodecError.InvalidInvariant
+        }
+        cloud.push(d)
+        prev = d
+        has_prev = true
+    }
+    check_eof(r)?
+    dot_context_from_parts(move clock, move cloud)
+}
+
+/// Encodes a `GCounter` into a deterministic binary byte vector.
+pub fn GCounter.encode(g: GCounter) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(2u64 + (g.len() * 4u64))
+    write_header(mut out, TAG_GCOUNTER)
+    write_vclock_body(mut out, g.clock_view())
+    out
+}
+
+/// Decodes a `GCounter` with strict canonical validation.
+pub fn GCounter.decode(bytes: [u8]) -> GCounter fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_GCOUNTER)?
+    let vc: VClock = read_vclock_body(mut r)?
+    check_eof(r)?
+    gcounter_from_vclock(move vc)
+}
+
+/// Encodes a `PNCounter` into a deterministic binary byte vector.
+pub fn PNCounter.encode(c: PNCounter) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_PNCOUNTER)
+    write_vclock_body(mut out, c.pos_view().clock_view())
+    write_vclock_body(mut out, c.neg_view().clock_view())
+    out
+}
+
+/// Decodes a `PNCounter` with strict canonical validation.
+pub fn PNCounter.decode(bytes: [u8]) -> PNCounter fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_PNCOUNTER)?
+    let pos: VClock = read_vclock_body(mut r)?
+    let neg: VClock = read_vclock_body(mut r)?
+    check_eof(r)?
+    pncounter_from_parts(gcounter_from_vclock(move pos), gcounter_from_vclock(move neg))
+}
+
+/// Encodes an `LWWReg<str>` into a deterministic binary byte vector.
+pub fn encode_lwwreg_str(reg: LWWReg<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_LWWREG_STR)
+    write_varint(mut out, reg.stamp.timestamp)
+    write_varint(mut out, reg.stamp.actor)
+    write_str(mut out, reg.val)
+    out
+}
+
+/// Decodes an `LWWReg<str>` with strict UTF-8 and EOF validation.
+pub fn decode_lwwreg_str(bytes: [u8]) -> LWWReg<str> fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_LWWREG_STR)?
+    let timestamp: u64 = read_varint(mut r)?
+    let actor: u64 = read_varint(mut r)?
+    let val: str = read_str(mut r)?
+    check_eof(r)?
+    LWWReg.new<str>(move val, timestamp, actor)
+}
+
+/// Encodes an `MVReg<str>` into a deterministic binary byte vector.
+pub fn encode_mvreg_str(reg: MVReg<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_MVREG_STR)
+    write_mvreg_str_body(mut out, reg)
+    out
+}
+
+/// Decodes an `MVReg<str>` with strict canonical order and EOF validation.
+pub fn decode_mvreg_str(bytes: [u8]) -> MVReg<str> fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_MVREG_STR)?
+    let out: MVReg<str> = read_mvreg_str_body(mut r)?
+    check_eof(r)?
+    out
+}
+
+/// Encodes an `Orswot<str>` into a deterministic binary byte vector.
+pub fn encode_orswot_str(s: Orswot<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_ORSWOT_STR)
+    write_orswot_str_body(mut out, s)
+    out
+}
+
+/// Decodes an `Orswot<str>` with strict canonical key/clock order and EOF validation.
+pub fn decode_orswot_str(bytes: [u8]) -> Orswot<str> fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_ORSWOT_STR)?
+    let out: Orswot<str> = read_orswot_str_body(mut r)?
+    check_eof(r)?
+    out
+}
+
+/// Encodes an `RgaText` into a deterministic binary byte vector.
+pub fn RgaText.encode(r: RgaText) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_RGA_TEXT)
+    write_varint(mut out, r.clock())
+    let ns: [RgaNode] = r.nodes()
+    write_varint(mut out, ns.len)
+    for i in 0..ns.len {
+        write_rga_node(mut out, ns[i])
+    }
+    let ps: [RgaNode] = rga_pending_view(r)
+    write_varint(mut out, ps.len)
+    for i in 0..ps.len {
+        write_rga_node(mut out, ps[i])
+    }
+    let dels: view std.BTreeSet<OpId> = rga_pending_deletes_view(r)
+    write_varint(mut out, dels.len())
+    dels.for_each { del_id =>
+        write_varint(mut out, del_id.counter)
+        write_varint(mut out, del_id.actor)
+    }
+    out
+}
+
+/// Decodes an `RgaText` with strict Unicode scalar, duplicate-OpId, and anti-DoS validation,
+/// reconstructing canonical document order deterministically.
+pub fn RgaText.decode(bytes: [u8]) -> RgaText fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_RGA_TEXT)?
+    let clock: u64 = read_varint(mut r)?
+
+    let seen_ids: std.BTreeSet<OpId> = std.BTreeSet.new<OpId>()
+
+    let n_count: u64 = read_count(mut r, 6u64)?
+    let nodes: Vec<RgaNode> = Vec.with_capacity<RgaNode>(n_count)
+    for _ in 0..n_count {
+        let node: RgaNode = read_rga_node(mut r)?
+        if !seen_ids.insert(node.id) {
+            fail CodecError.InvalidInvariant
+        }
+        nodes.push(node)
+    }
+
+    let p_count: u64 = read_count(mut r, 6u64)?
+    let pending: Vec<RgaNode> = Vec.with_capacity<RgaNode>(p_count)
+    for _ in 0..p_count {
+        let node: RgaNode = read_rga_node(mut r)?
+        if !seen_ids.insert(node.id) {
+            fail CodecError.InvalidInvariant
+        }
+        pending.push(node)
+    }
+
+    let d_count: u64 = read_count(mut r, 2u64)?
+    let dels: std.BTreeSet<OpId> = std.BTreeSet.new<OpId>()
+    let has_prev_d: bool = false
+    let prev_d: OpId = ROOT_OP_ID
+    for _ in 0..d_count {
+        let counter: u64 = read_varint(mut r)?
+        let actor: u64 = read_varint(mut r)?
+        if counter == 0u64 {
+            fail CodecError.InvalidInvariant
+        }
+        let id: OpId = OpId { counter, actor }
+        if has_prev_d && !(prev_d < id) {
+            fail CodecError.InvalidInvariant
+        }
+        prev_d = id
+        has_prev_d = true
+        let _ = dels.insert(id)
+    }
+
+    check_eof(r)?
+    rga_from_raw(clock, nodes.view_of(), pending.view_of(), dels)
+}
+
+/// Encodes a recursive `ORMap` into a deterministic binary byte vector.
+pub fn ORMap.encode(m: ORMap) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    write_header(mut out, TAG_ORMAP)
+    write_ormap_body(mut out, m)
+    out
+}
+
+/// Decodes a recursive `ORMap` with strict depth limit (`CODEC_MAX_DEPTH`), canonical order,
+/// and anti-DoS validation.
+pub fn ORMap.decode(bytes: [u8]) -> ORMap fails { CodecError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    read_header(mut r, TAG_ORMAP)?
+    let out: ORMap = read_ormap_body(mut r, 0u64)?
+    check_eof(r)?
+    out
+}
+
+/// Function aliases for callers preferring free-function codec dispatch.
+@inline pub fn encode_vclock(c: VClock) -> Vec<u8> { c.encode() }
+@inline pub fn decode_vclock(bytes: [u8]) -> VClock fails { CodecError } { VClock.decode(bytes)? }
+@inline pub fn encode_dot_context(ctx: DotContext) -> Vec<u8> { ctx.encode() }
+@inline pub fn decode_dot_context(bytes: [u8]) -> DotContext fails { CodecError } { DotContext.decode(bytes)? }
+@inline pub fn encode_gcounter(g: GCounter) -> Vec<u8> { g.encode() }
+@inline pub fn decode_gcounter(bytes: [u8]) -> GCounter fails { CodecError } { GCounter.decode(bytes)? }
+@inline pub fn encode_pncounter(c: PNCounter) -> Vec<u8> { c.encode() }
+@inline pub fn decode_pncounter(bytes: [u8]) -> PNCounter fails { CodecError } { PNCounter.decode(bytes)? }
+@inline pub fn encode_rga_text(r: RgaText) -> Vec<u8> { r.encode() }
+@inline pub fn decode_rga_text(bytes: [u8]) -> RgaText fails { CodecError } { RgaText.decode(bytes)? }
+@inline pub fn encode_ormap(m: ORMap) -> Vec<u8> { m.encode() }
+@inline pub fn decode_ormap(bytes: [u8]) -> ORMap fails { CodecError } { ORMap.decode(bytes)? }

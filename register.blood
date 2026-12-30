@@ -1,0 +1,304 @@
+/// Distributed register CRDTs: `LWWReg<T>` (Last-Write-Wins with deterministic
+/// `(timestamp, actor)` tie-breaking) and `MVReg<T>` (causal Multi-Value Register
+/// preserving concurrent siblings in canonical deterministic `VClock`/`Dot` order).
+namespace crdt
+
+/// Deterministic total-order stamp `(timestamp, actor)` for `LWWReg` and `LWWMap`.
+/// No wall clock dependency (`caps: []`).
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Default)
+pub struct LwwStamp {
+    pub timestamp: u64,
+    pub actor: u64,
+}
+
+/// Constructs an `LwwStamp`.
+@inline
+pub fn LwwStamp.new(timestamp: u64, actor: u64) -> LwwStamp {
+    LwwStamp { timestamp, actor }
+}
+
+/// Validation failure when two distinct values share the exact same `(timestamp, actor)` stamp.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum LwwValidation {
+    ConflictingStamp,
+}
+
+/// Last-Write-Wins Register with deterministic `(timestamp, actor)` tie-breaking.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct LWWReg<T> {
+    pub val: T,
+    pub stamp: LwwStamp,
+}
+
+/// Constructs an `LWWReg` initialized with `val` at `(timestamp, actor)`.
+pub fn LWWReg.new<T>(move val: T, timestamp: u64, actor: u64) -> LWWReg<T> {
+    LWWReg { val: move val, stamp: LwwStamp { timestamp, actor } }
+}
+
+/// Clones and returns the current value stored in `r`.
+@inline
+pub fn LWWReg.read<T: std.Clone>(r: LWWReg<T>) -> T {
+    r.val.clone()
+}
+
+/// Borrows the current value stored in `r` without cloning.
+@inline
+pub fn LWWReg.read_view<T>(r: LWWReg<T>) -> view T {
+    r.val
+}
+
+/// Returns the winning write's timestamp.
+@inline
+pub fn LWWReg.timestamp<T>(r: LWWReg<T>) -> u64 {
+    r.stamp.timestamp
+}
+
+/// Returns the winning write's actor identifier.
+@inline
+pub fn LWWReg.actor<T>(r: LWWReg<T>) -> u64 {
+    r.stamp.actor
+}
+
+/// Checks whether updating `r` with `(val, timestamp, actor)` avoids reusing a stamp with a
+/// different value (which would break associativity/commutativity).
+pub fn LWWReg.validate_update<T: std.Eq>(r: LWWReg<T>, val: T, timestamp: u64, actor: u64) fails { LwwValidation } {
+    let s: LwwStamp = LwwStamp { timestamp, actor }
+    if r.stamp == s && !(r.val == val) {
+        fail LwwValidation.ConflictingStamp
+    }
+}
+
+/// Checks whether merging `r` with `other` avoids conflicting values at an identical stamp.
+pub fn LWWReg.validate_merge<T: std.Eq>(r: LWWReg<T>, other: LWWReg<T>) fails { LwwValidation } {
+    if r.stamp == other.stamp && !(r.val == other.val) {
+        fail LwwValidation.ConflictingStamp
+    }
+}
+
+/// Replaces `r.val` if `(timestamp, actor)` is strictly greater than `r.stamp`.
+/// Returns `true` when the register was updated.
+pub fn LWWReg.update<T>(mut r: LWWReg<T>, move val: T, timestamp: u64, actor: u64) -> bool {
+    let s: LwwStamp = LwwStamp { timestamp, actor }
+    if r.stamp < s {
+        r.val = move val
+        r.stamp = s
+        true
+    } else {
+        false
+    }
+}
+
+/// Join-semilattice merge keeping the value with the greater `(timestamp, actor)` stamp.
+pub fn LWWReg.merge<T: std.Clone>(mut r: LWWReg<T>, other: LWWReg<T>) {
+    if r.stamp < other.stamp {
+        r.val = other.val.clone()
+        r.stamp = other.stamp
+    }
+}
+
+/// Single versioned value inside an `MVReg<T>`.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct MvEntry<T> {
+    pub clock: VClock,
+    pub val: T,
+}
+
+/// Replicable operation over an `MVReg<T>`.
+@derive(std.Eq, std.Show)
+pub enum MvRegOp<T> {
+    Put { clock: VClock, val: T },
+}
+
+/// Validation failure when two replicas write different values with the exact same `VClock`.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum MvValidation {
+    ConflictingClock,
+}
+
+/// Multi-Value Register (Riak / `rust-crdt` style): overwrites causally dominated values
+/// and preserves concurrent siblings in canonical deterministic `VClock` (`Dot`) order.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct MVReg<T> {
+    priv entries: Vec<MvEntry<T>>,
+}
+
+impl<T> std.Default for MVReg<T> {
+    fn default() -> Self {
+        MVReg { entries: Vec.new<MvEntry<T>>() }
+    }
+}
+
+/// Constructs an empty `MVReg<T>`.
+pub fn MVReg.new<T>() -> MVReg<T> {
+    MVReg { entries: Vec.new<MvEntry<T>>() }
+}
+
+/// Internal constructor used by `codec` after validating sorted canonical entries.
+priv fn mvreg_from_sorted<T>(move entries: Vec<MvEntry<T>>) -> MVReg<T> {
+    MVReg { entries: move entries }
+}
+
+/// Number of concurrent sibling values currently stored.
+@inline
+pub fn MVReg.len<T>(r: MVReg<T>) -> u64 {
+    r.entries.len()
+}
+
+/// True iff the register currently holds no values.
+@inline
+pub fn MVReg.is_empty<T>(r: MVReg<T>) -> bool {
+    r.entries.is_empty()
+}
+
+/// Borrows all `(clock, val)` entries in canonical deterministic `VClock` order.
+@inline
+pub fn MVReg.entries<T>(r: MVReg<T>) -> [MvEntry<T>] {
+    r.entries.view_of()
+}
+
+/// Computes the join of all entry clocks in `r`.
+pub fn MVReg.clock<T>(r: MVReg<T>) -> VClock {
+    let out: VClock = VClock.new()
+    let es: [MvEntry<T>] = r.entries.view_of()
+    for i in 0..es.len {
+        out.merge(es[i].clock)
+    }
+    out
+}
+
+/// Returns the causal read context (empty payload) for deriving `AddCtx`/`RmCtx`.
+pub fn MVReg.read_ctx<T>(r: MVReg<T>) -> ReadCtx<()> {
+    let c: VClock = r.clock()
+    ReadCtx { add_clock: c.clone(), rm_clock: c, val: () }
+}
+
+/// Returns all current concurrent values in deterministic canonical `VClock` order.
+pub fn MVReg.read<T: std.Clone>(r: MVReg<T>) -> Vec<T> {
+    let es: [MvEntry<T>] = r.entries.view_of()
+    let out: Vec<T> = Vec.with_capacity<T>(es.len)
+    for i in 0..es.len {
+        out.push(es[i].val.clone())
+    }
+    out
+}
+
+/// Returns all current concurrent values together with their causal `ReadCtx`.
+pub fn MVReg.read_with_ctx<T: std.Clone>(r: MVReg<T>) -> ReadCtx<Vec<T>> {
+    let c: VClock = r.clock()
+    let vals: Vec<T> = r.read()
+    ReadCtx { add_clock: c.clone(), rm_clock: c, val: move vals }
+}
+
+/// Pure op generator: builds a `Put` op using `ctx.clock` without mutating `r`.
+pub fn MVReg.write_op<T>(_r: MVReg<T>, move val: T, ctx: AddCtx) -> MvRegOp<T> {
+    MvRegOp.Put { clock: ctx.clock.clone(), val: move val }
+}
+
+/// Validates that no two entries in `r` and `other` share an identical `VClock` with
+/// different values.
+pub fn MVReg.validate_merge<T: std.Eq>(r: MVReg<T>, other: MVReg<T>) fails { MvValidation } {
+    let a: [MvEntry<T>] = r.entries.view_of()
+    let b: [MvEntry<T>] = other.entries.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len && j < b.len {
+        match VClock.lex_cmp(a[i].clock, b[j].clock) {
+            std.Ordering.Less => i += 1u64,
+            std.Ordering.Greater => j += 1u64,
+            std.Ordering.Equal => {
+                if !(a[i].val == b[j].val) {
+                    fail MvValidation.ConflictingClock
+                }
+                i += 1u64
+                j += 1u64
+            }
+        }
+    }
+}
+
+/// Applies an `MvRegOp<T>` causally, dropping dominated entries and keeping canonical sorted order.
+pub fn MVReg.apply<T>(mut r: MVReg<T>, move op: MvRegOp<T>) {
+    let MvRegOp.Put { clock, val } = move op
+    if clock.is_empty() {
+        return
+    }
+    let es: [MvEntry<T>] = r.entries.view_of()
+    for i in 0..es.len {
+        if es[i].clock.descends(clock) {
+            return
+        }
+    }
+    r.entries.retain { e => !clock.dominates(e.clock) }
+    r.entries.push(MvEntry { clock: move clock, val: move val })
+    r.entries.sort_by { (a: MvEntry<T>, b: MvEntry<T>) -> std.Ordering => VClock.lex_cmp(a.clock, b.clock) }
+}
+
+/// Writes `val` using causal context `ctx`, replacing causally dominated siblings in place.
+pub fn MVReg.write<T>(mut r: MVReg<T>, move val: T, ctx: AddCtx) {
+    r.apply(MvRegOp.Put { clock: ctx.clock.clone(), val: move val })
+}
+
+/// Convenience write: derives an `AddCtx` from `r.read_ctx()` for `actor` and applies `val`.
+pub fn MVReg.put<T>(mut r: MVReg<T>, move val: T, actor: u64) {
+    let ctx: AddCtx = r.read_ctx().derive_add_ctx(actor)
+    r.write(move val, ctx)
+}
+
+/// Helper: true iff any entry in `es` strictly dominates `target`.
+priv fn mv_any_dominates<T>(es: [MvEntry<T>], target: VClock) -> bool {
+    for i in 0..es.len {
+        if es[i].clock.dominates(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Helper: true iff any entry in `es` causally descends from `target` (`>= target`).
+priv fn mv_any_descends<T>(es: [MvEntry<T>], target: VClock) -> bool {
+    for i in 0..es.len {
+        if es[i].clock.descends(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Join-semilattice merge keeping all causally maximal entries in canonical `VClock` order.
+pub fn MVReg.merge<T: std.Clone>(mut r: MVReg<T>, other: MVReg<T>) {
+    if other.entries.is_empty() {
+        return
+    }
+    if r.entries.is_empty() {
+        r.entries = other.entries.clone()
+        return
+    }
+    let bs: [MvEntry<T>] = other.entries.view_of()
+    r.entries.retain { ea => !mv_any_dominates<T>(bs, ea.clock) }
+    let to_add: Vec<MvEntry<T>> = Vec.new<MvEntry<T>>()
+    let surviving_a: [MvEntry<T>] = r.entries.view_of()
+    for j in 0..bs.len {
+        if !mv_any_descends<T>(surviving_a, bs[j].clock) {
+            to_add.push(bs[j].clone())
+        }
+    }
+    if !to_add.is_empty() {
+        for item in move to_add {
+            r.entries.push(move item)
+        }
+        r.entries.sort_by { (a: MvEntry<T>, b: MvEntry<T>) -> std.Ordering => VClock.lex_cmp(a.clock, b.clock) }
+    }
+}
+
+/// Forgets dots dominated by `clock` on every entry, dropping entries whose clock becomes empty,
+/// and restores canonical `VClock.lex_cmp` order.
+pub fn MVReg.reset_remove<T>(mut r: MVReg<T>, clock: VClock) {
+    if clock.is_empty() || r.entries.is_empty() {
+        return
+    }
+    for entry in mut r.entries {
+        entry.clock.reset_remove(clock)
+    }
+    r.entries.retain { e => !e.clock.is_empty() }
+    r.entries.sort_by { (a: MvEntry<T>, b: MvEntry<T>) -> std.Ordering => VClock.lex_cmp(a.clock, b.clock) }
+}
