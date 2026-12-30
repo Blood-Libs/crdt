@@ -270,25 +270,23 @@ priv fn read_orswot_str_body(mut r: std.bytes.Reader) -> Orswot<str> fails { Cod
     let clock: VClock = read_vclock_body(mut r)?
 
     let entry_count: u64 = read_count(mut r, 2u64)?
-    let entries: std.BTreeMap<str, VClock> = std.BTreeMap.new<str, VClock>()
-    let has_prev_key: bool = false
-    let prev_key: str = ""
-    for _ in 0..entry_count {
+    let keys: Vec<str> = Vec.with_capacity<str>(entry_count)
+    let clocks: Vec<VClock> = Vec.with_capacity<VClock>(entry_count)
+    for i in 0..entry_count {
         let elem: str = read_str(mut r)?
         let vc: VClock = read_vclock_body(mut r)?
         if vc.is_empty() {
             fail CodecError.InvalidInvariant
         }
-        if has_prev_key && !(prev_key < elem) {
+        if i > 0u64 && !(keys[i - 1u64] < elem) {
             fail CodecError.InvalidInvariant
         }
-        prev_key = elem.clone()
-        has_prev_key = true
-        entries.insert(move elem, move vc)
+        keys.push(move elem)
+        clocks.push(move vc)
     }
 
     let def_count: u64 = read_count(mut r, 2u64)?
-    let deferred: std.BTreeMap<ClockKey, std.BTreeSet<str>> = std.BTreeMap.new<ClockKey, std.BTreeSet<str>>()
+    let deferred: Vec<OrswotDeferred<str>> = Vec.with_capacity<OrswotDeferred<str>>(def_count)
     let has_prev_ck: bool = false
     let prev_ck: VClock = VClock.new()
     for _ in 0..def_count {
@@ -317,10 +315,10 @@ priv fn read_orswot_str_body(mut r: std.bytes.Reader) -> Orswot<str> fails { Cod
         }
         prev_ck = dclock.clone()
         has_prev_ck = true
-        deferred.insert(ClockKey { clock: move dclock }, move members)
+        deferred.push(orswot_deferred_new<str>(move dclock, move members))
     }
 
-    orswot_from_parts<str>(move clock, move entries, move deferred)
+    orswot_from_sorted_parts<str>(move clock, move keys, move clocks, move deferred)
 }
 
 priv fn write_rga_node(mut out: Vec<u8>, node: RgaNode) {
@@ -569,7 +567,8 @@ pub fn GCounter.decode(bytes: [u8]) -> GCounter fails { CodecError } {
 
 /// Encodes a `PNCounter` into a deterministic binary byte vector.
 pub fn PNCounter.encode(c: PNCounter) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new<u8>()
+    let est: u64 = 4u64 + (c.pos_view().len() + c.neg_view().len()) * 4u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(est)
     write_header(mut out, TAG_PNCOUNTER)
     write_vclock_body(mut out, c.pos_view().clock_view())
     write_vclock_body(mut out, c.neg_view().clock_view())

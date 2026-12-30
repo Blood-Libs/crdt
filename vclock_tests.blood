@@ -406,3 +406,56 @@ test "pncounter 4-replica partition gossip convergence" (seed: u64, mut t: std.T
         assert nodes[i].read() == nodes[0u64].read()
     }
 }
+
+test "vclock inline-to-spilled and spilled-to-inline canonical transitions" {
+    // Grow from 0 -> 12 actors (crossing inline capacity 4 via both inc_mut and apply).
+    let big: VClock = VClock.new()
+    for a in 1u64..=12u64 {
+        let d: Dot = big.inc_mut(a * 10u64)
+        assert d == Dot.new(a * 10u64, 1u64)
+    }
+    assert big.len() == 12u64
+    assert big.get(10u64) == 1u64
+    assert big.get(120u64) == 1u64
+    assert big.get(55u64) == 0u64
+
+    // Merge inline into spilled and spilled into inline (both subset, append, and mid-insert).
+    let small: VClock = VClock.from_dots([Dot.new(5u64, 3u64), Dot.new(20u64, 9u64), Dot.new(130u64, 2u64)])
+    let m1: VClock = big.clone()
+    m1.merge(small)
+    let m2: VClock = small.clone()
+    m2.merge(big)
+    assert m1 == m2
+    assert std.Hash.hash(m1) == std.Hash.hash(m2)
+    assert m1.len() == 14u64
+    assert m1.get(5u64) == 3u64
+    assert m1.get(20u64) == 9u64
+    assert m1.get(130u64) == 2u64
+
+    // Spilled reset_remove shrinking back to <= 4 actors must equal fresh inline VClock.
+    let shrunk: VClock = m1.clone()
+    shrunk.reset_remove(big)
+    let expected: VClock = VClock.from_dots([Dot.new(5u64, 3u64), Dot.new(20u64, 9u64), Dot.new(130u64, 2u64)])
+    assert shrunk == expected
+    assert std.Hash.hash(shrunk) == std.Hash.hash(expected)
+    assert shrunk.len() == 3u64
+
+    // Spilled glb shrinking back to <= 4 actors must equal fresh inline VClock.
+    let g: VClock = m1.clone()
+    g.glb(small)
+    assert g == expected
+    assert std.Hash.hash(g) == std.Hash.hash(expected)
+
+    // clone_without and intersection across spilled boundary.
+    assert m1.clone_without(big) == expected
+    let inter: VClock = VClock.intersection(m1, small)
+    assert inter == expected
+
+    // Codec roundtrip on both inline and spilled clocks.
+    let enc_big: Vec<u8> = m1.encode()
+    let dec_big: VClock = VClock.decode(enc_big.view_of())?
+    assert dec_big == m1
+    let enc_small: Vec<u8> = shrunk.encode()
+    let dec_small: VClock = VClock.decode(enc_small.view_of())?
+    assert dec_small == shrunk
+}

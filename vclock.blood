@@ -1,8 +1,9 @@
 /// Causality primitives for state-based (CvRDT) and op-based (CmRDT) CRDTs:
 /// `Dot`, `VClock`, `DotRange`, `ClockOrder`, `ReadCtx`/`AddCtx`/`RmCtx`, and `DotContext`.
 ///
-/// `VClock` stores entries in a compact sorted `Vec<Dot>` with strictly positive counters,
-/// giving O(log n) binary-search lookups and single-pass O(n + m) merge, comparison,
+/// `VClock` stores up to 4 active actors inline (`[Dot; 4]`) with automatic overflow to a
+/// compact sorted `Vec<Dot>`, giving zero-allocation fast paths for common small-cluster and
+/// per-element clocks, O(log n) lookups, and single-pass O(n + m) in-place merge, comparison,
 /// intersection, greatest-lower-bound, and reset-remove without hash-map overhead.
 namespace crdt
 
@@ -69,20 +70,81 @@ pub struct DotRange {
     pub end: u64,
 }
 
+priv const VCLOCK_INLINE_CAP: u64 = 4u64
+priv const VCLOCK_SPILLED: u8 = 255u8
+priv const ZERO_DOT: Dot = Dot { actor: 0u64, counter: 0u64 }
+
 /// Vector clock tracking causal history across actors.
 ///
 /// Invariants:
-/// - `dots` is strictly sorted ascending by `actor`.
-/// - Every stored dot has `counter > 0` (missing actors have implicit counter `0`).
-@derive(std.Eq, std.Hash, std.Default)
+/// - Active dots are strictly sorted ascending by `actor` with `counter > 0`.
+/// - When `len <= 4`: `inline_len == len`, active dots occupy `inline_dots[0..len]`,
+///   remaining inline slots are `ZERO_DOT`, and `spill` is empty.
+/// - When `len > 4`: `inline_len == VCLOCK_SPILLED`, `inline_dots` is all `ZERO_DOT`,
+///   and active dots live in `spill`.
 pub struct VClock {
-    priv dots: Vec<Dot>,
+    priv inline_dots: [Dot; 4],
+    priv inline_len: u8,
+    priv spill: Vec<Dot>,
+}
+
+impl std.Default for VClock {
+    @inline
+    fn default() -> Self {
+        VClock.new()
+    }
+}
+
+impl std.Eq for VClock {
+    @inline
+    @overflow(wrap)
+    fn eq(a: Self, b: Self) -> bool {
+        if a.inline_len != b.inline_len {
+            return false
+        }
+        if a.inline_len == 0u8 {
+            return true
+        }
+        if a.inline_len == 1u8 {
+            return a.inline_dots[0u64].actor == b.inline_dots[0u64].actor
+                && a.inline_dots[0u64].counter == b.inline_dots[0u64].counter
+        }
+        let xs: [Dot] = a.dots()
+        let ys: [Dot] = b.dots()
+        let n: u64 = xs.len
+        if n != ys.len {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < n {
+            if xs[i].actor != ys[i].actor || xs[i].counter != ys[i].counter {
+                return false
+            }
+            i += 1u64
+        }
+        true
+    }
+}
+
+impl std.Hash for VClock {
+    @overflow(wrap)
+    fn hash(v: Self) -> u64 {
+        let ds: [Dot] = v.dots()
+        let h: u64 = 0xcbf2_9ce4_8422_2325u64
+        let i: u64 = 0u64
+        while i < ds.len {
+            h = (h ^ ds[i].actor) * 0x0100_0000_01b3u64
+            h = (h ^ ds[i].counter) * 0x0100_0000_01b3u64
+            i += 1u64
+        }
+        h
+    }
 }
 
 impl std.Show for VClock {
     fn show(c: Self, mut s: str) {
         s.push("<")
-        let ds: [Dot] = c.dots.view_of()
+        let ds: [Dot] = c.dots()
         for i in 0..ds.len {
             if i > 0u64 {
                 s.push(", ")
@@ -95,12 +157,28 @@ impl std.Show for VClock {
     }
 }
 
-/// Binary search for `actor` in a strictly actor-sorted `Vec<Dot>`.
-/// Returns `(true, idx)` if found, or `(false, insert_pos)` if absent.
+/// Search for `actor` in a strictly actor-sorted dot slice.
+/// Uses linear scan for tiny clocks (`<= 8`) and binary search above that.
 @inline
+@overflow(wrap)
 priv fn vclock_find(dots: [Dot], actor: u64) -> (bool, u64) {
+    let n: u64 = dots.len
+    if n <= 8u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let a: u64 = dots[i].actor
+            if a == actor {
+                return (true, i)
+            }
+            if a > actor {
+                return (false, i)
+            }
+            i += 1u64
+        }
+        return (false, n)
+    }
     let lo: u64 = 0u64
-    let hi: u64 = dots.len
+    let hi: u64 = n
     while lo < hi {
         let mid: u64 = lo + ((hi - lo) >> 1u64)
         let a: u64 = dots[mid].actor
@@ -115,16 +193,39 @@ priv fn vclock_find(dots: [Dot], actor: u64) -> (bool, u64) {
     (false, lo)
 }
 
-/// Returns an empty vector clock.
-pub fn VClock.new() -> VClock {
-    VClock { dots: Vec.new<Dot>() }
+/// Inserts a `Copy` `Dot` at `idx <= v.len()` in place without failing.
+@inline
+@overflow(wrap)
+priv fn vec_insert_dot(mut v: Vec<Dot>, idx: u64, d: Dot) {
+    let n: u64 = v.len()
+    v.push(d)
+    if idx < n {
+        v.copy_within(idx + 1u64, idx, n - idx)
+        v[idx] = d
+    }
 }
 
-/// Returns a vector clock containing a single dot (empty if `d.counter == 0`).
+/// Returns an empty vector clock (zero heap allocations).
+@inline
+pub fn VClock.new() -> VClock {
+    VClock {
+        inline_dots: [ZERO_DOT; 4],
+        inline_len: 0u8,
+        spill: Vec.new<Dot>(),
+    }
+}
+
+/// Returns a vector clock containing a single dot (empty if `d.counter == 0`; zero heap allocations).
+@inline
 pub fn VClock.from_dot(d: Dot) -> VClock {
-    let c: VClock = VClock.new()
-    c.apply(d)
-    c
+    if d.counter == 0u64 {
+        return VClock.new()
+    }
+    VClock {
+        inline_dots: [d, ZERO_DOT, ZERO_DOT, ZERO_DOT],
+        inline_len: 1u8,
+        spill: Vec.new<Dot>(),
+    }
 }
 
 /// Builds a vector clock by applying every dot in `ds`.
@@ -137,37 +238,92 @@ pub fn VClock.from_dots(ds: [Dot]) -> VClock {
 }
 
 /// Internal constructor used by `codec` after validating sorted positive dots.
+@overflow(wrap)
 priv fn vclock_from_sorted(move dots: Vec<Dot>) -> VClock {
-    VClock { dots: move dots }
+    let n: u64 = dots.len()
+    if n <= VCLOCK_INLINE_CAP {
+        let arr: [Dot; 4] = [ZERO_DOT; 4]
+        let i: u64 = 0u64
+        while i < n {
+            arr[i] = dots[i]
+            i += 1u64
+        }
+        VClock {
+            inline_dots: arr,
+            inline_len: n.to_u8(),
+            spill: Vec.new<Dot>(),
+        }
+    } else {
+        VClock {
+            inline_dots: [ZERO_DOT; 4],
+            inline_len: VCLOCK_SPILLED,
+            spill: move dots,
+        }
+    }
 }
 
 /// Number of active (non-zero) actors recorded in this clock.
 @inline
 pub fn VClock.len(c: VClock) -> u64 {
-    c.dots.len()
+    if c.inline_len != VCLOCK_SPILLED {
+        c.inline_len.to_u64()
+    } else {
+        c.spill.len()
+    }
 }
 
 /// True iff no actor has a non-zero counter.
 @inline
 pub fn VClock.is_empty(c: VClock) -> bool {
-    c.dots.is_empty()
+    c.inline_len == 0u8
 }
 
 /// Borrows the canonical sorted slice of active dots without copying.
 @inline
 pub fn VClock.dots(c: VClock) -> [Dot] {
-    c.dots.view_of()
+    if c.inline_len != VCLOCK_SPILLED {
+        c.inline_dots[0u64..c.inline_len.to_u64()]
+    } else {
+        c.spill.view_of()
+    }
 }
 
 /// Returns an owned copy of the active dots sorted by `actor`.
+@overflow(wrap)
 pub fn VClock.dots_cloned(c: VClock) -> Vec<Dot> {
-    c.dots.clone()
+    if c.inline_len == VCLOCK_SPILLED {
+        return c.spill.clone()
+    }
+    let n: u64 = c.inline_len.to_u64()
+    let out: Vec<Dot> = Vec.with_capacity<Dot>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(c.inline_dots[i])
+        i += 1u64
+    }
+    out
 }
 
-/// Returns the counter for `actor` (`0` when absent) in O(log n).
+/// Returns the counter for `actor` (`0` when absent) in O(log n) (inline fast-path for `<= 4`).
 @inline
+@overflow(wrap)
 pub fn VClock.get(c: VClock, actor: u64) -> u64 {
-    let ds: [Dot] = c.dots.view_of()
+    if c.inline_len != VCLOCK_SPILLED {
+        let n: u64 = c.inline_len.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let a: u64 = c.inline_dots[i].actor
+            if a == actor {
+                return c.inline_dots[i].counter
+            }
+            if a > actor {
+                return 0u64
+            }
+            i += 1u64
+        }
+        return 0u64
+    }
+    let ds: [Dot] = c.spill.view_of()
     let (found, idx): (bool, u64) = vclock_find(ds, actor)
     if found { ds[idx].counter } else { 0u64 }
 }
@@ -184,11 +340,73 @@ pub fn VClock.inc(c: VClock, actor: u64) -> Dot {
     Dot.new(actor, c.get(actor).saturating_add(1u64))
 }
 
-/// Increments `actor`'s counter in place and returns the newly witnessed `Dot`.
+/// Internal single-lookup in-place increment by `delta` (saturating at `u64.MAX`).
+@inline
+@overflow(wrap)
+priv fn vclock_add_mut(mut c: VClock, actor: u64, delta: u64) -> Dot {
+    if c.inline_len != VCLOCK_SPILLED {
+        let n: u64 = c.inline_len.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let a: u64 = c.inline_dots[i].actor
+            if a == actor {
+                let next: u64 = c.inline_dots[i].counter.saturating_add(delta)
+                c.inline_dots[i].counter = next
+                return Dot { actor, counter: next }
+            }
+            if a > actor {
+                break
+            }
+            i += 1u64
+        }
+        if delta == 0u64 {
+            return Dot { actor, counter: 0u64 }
+        }
+        let d: Dot = Dot { actor, counter: delta }
+        if n < VCLOCK_INLINE_CAP {
+            let k: u64 = n
+            while k > i {
+                c.inline_dots[k] = c.inline_dots[k - 1u64]
+                k -= 1u64
+            }
+            c.inline_dots[i] = d
+            c.inline_len = (n + 1u64).to_u8()
+            return d
+        }
+        let v: Vec<Dot> = Vec.with_capacity<Dot>(8u64)
+        let k: u64 = 0u64
+        while k < i {
+            v.push(c.inline_dots[k])
+            k += 1u64
+        }
+        v.push(d)
+        while k < VCLOCK_INLINE_CAP {
+            v.push(c.inline_dots[k])
+            k += 1u64
+        }
+        c.inline_dots = [ZERO_DOT; 4]
+        c.inline_len = VCLOCK_SPILLED
+        c.spill = move v
+        return d
+    }
+    let (found, idx): (bool, u64) = vclock_find(c.spill.view_of(), actor)
+    if found {
+        let next: u64 = c.spill[idx].counter.saturating_add(delta)
+        c.spill[idx].counter = next
+        Dot { actor, counter: next }
+    } else if delta == 0u64 {
+        Dot { actor, counter: 0u64 }
+    } else {
+        let d: Dot = Dot { actor, counter: delta }
+        vec_insert_dot(mut c.spill, idx, d)
+        d
+    }
+}
+
+/// Increments `actor`'s counter in place in a single lookup and returns the newly witnessed `Dot`.
+@inline
 pub fn VClock.inc_mut(mut c: VClock, actor: u64) -> Dot {
-    let d: Dot = c.inc(actor)
-    c.apply(d)
-    d
+    vclock_add_mut(mut c, actor, 1u64)
 }
 
 /// Validates that applying `d` does not skip any counter from `d.actor` (source order).
@@ -207,61 +425,89 @@ pub fn VClock.validate_merge(_c: VClock, _other: VClock) -> bool {
     true
 }
 
-/// Inserts a `Copy` `Dot` at `idx <= v.len()` in place without failing.
-@inline
-priv fn vec_insert_dot(mut v: Vec<Dot>, idx: u64, d: Dot) {
-    let n: u64 = v.len()
-    v.push(d)
-    if idx < n {
-        v.copy_within(idx + 1u64, idx, n - idx)
-        v[idx] = d
-    }
-}
-
 /// Monotonically applies `d` to `c` (no-op if `d.counter <= c.get(d.actor)`).
+@inline
+@overflow(wrap)
 pub fn VClock.apply(mut c: VClock, d: Dot) {
     if d.counter == 0u64 {
         return
     }
-    let (found, idx): (bool, u64) = vclock_find(c.dots.view_of(), d.actor)
+    if c.inline_len != VCLOCK_SPILLED {
+        let n: u64 = c.inline_len.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            let a: u64 = c.inline_dots[i].actor
+            if a == d.actor {
+                if c.inline_dots[i].counter < d.counter {
+                    c.inline_dots[i].counter = d.counter
+                }
+                return
+            }
+            if a > d.actor {
+                break
+            }
+            i += 1u64
+        }
+        if n < VCLOCK_INLINE_CAP {
+            let k: u64 = n
+            while k > i {
+                c.inline_dots[k] = c.inline_dots[k - 1u64]
+                k -= 1u64
+            }
+            c.inline_dots[i] = d
+            c.inline_len = (n + 1u64).to_u8()
+            return
+        }
+        let v: Vec<Dot> = Vec.with_capacity<Dot>(8u64)
+        let k: u64 = 0u64
+        while k < i {
+            v.push(c.inline_dots[k])
+            k += 1u64
+        }
+        v.push(d)
+        while k < VCLOCK_INLINE_CAP {
+            v.push(c.inline_dots[k])
+            k += 1u64
+        }
+        c.inline_dots = [ZERO_DOT; 4]
+        c.inline_len = VCLOCK_SPILLED
+        c.spill = move v
+        return
+    }
+    let (found, idx): (bool, u64) = vclock_find(c.spill.view_of(), d.actor)
     if found {
-        if c.dots[idx].counter < d.counter {
-            c.dots[idx] = d
+        if c.spill[idx].counter < d.counter {
+            c.spill[idx].counter = d.counter
         }
     } else {
-        vec_insert_dot(mut c.dots, idx, d)
+        vec_insert_dot(mut c.spill, idx, d)
     }
 }
 
-/// Single-pass O(n + m) join-semilattice merge taking the pointwise maximum counter per actor.
-pub fn VClock.merge(mut c: VClock, other: VClock) {
-    let bn: u64 = other.dots.len()
-    if bn == 0u64 {
-        return
-    }
-    let an: u64 = c.dots.len()
-    if an == 0u64 {
-        c.dots = other.dots.clone()
-        return
-    }
+/// Cold path when merging two clocks requires allocating a new spilled `Vec<Dot>`.
+@cold
+@overflow(wrap)
+priv fn vclock_merge_alloc(mut c: VClock, other: VClock) {
+    let a: [Dot] = c.dots()
+    let b: [Dot] = other.dots()
+    let an: u64 = a.len
+    let bn: u64 = b.len
     let out: Vec<Dot> = Vec.with_capacity<Dot>(an + bn)
-    let a: [Dot] = c.dots.view_of()
-    let b: [Dot] = other.dots.view_of()
     let i: u64 = 0u64
     let j: u64 = 0u64
     while i < an && j < bn {
         let da: Dot = a[i]
         let db: Dot = b[j]
-        if da.actor < db.actor {
-            out.push(da)
-            i += 1u64
-        } else if db.actor < da.actor {
-            out.push(db)
-            j += 1u64
-        } else {
+        if da.actor == db.actor {
             let max_c: u64 = if da.counter >= db.counter { da.counter } else { db.counter }
             out.push(Dot { actor: da.actor, counter: max_c })
             i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            out.push(da)
+            i += 1u64
+        } else {
+            out.push(db)
             j += 1u64
         }
     }
@@ -273,15 +519,165 @@ pub fn VClock.merge(mut c: VClock, other: VClock) {
         out.push(b[j])
         j += 1u64
     }
-    c.dots = move out
+    c.inline_dots = [ZERO_DOT; 4]
+    c.inline_len = VCLOCK_SPILLED
+    c.spill = move out
+}
+
+/// Single-pass O(n + m) join-semilattice merge taking the pointwise maximum counter per actor.
+/// Runs zero-allocation in place for inline clocks (`<= 4` actors) and subset/append merges.
+@overflow(wrap)
+pub fn VClock.merge(mut c: VClock, other: VClock) {
+    if other.inline_len == 0u8 {
+        return
+    }
+    if c.inline_len == 0u8 {
+        if other.inline_len != VCLOCK_SPILLED {
+            c.inline_dots = other.inline_dots
+            c.inline_len = other.inline_len
+        } else {
+            c.inline_len = VCLOCK_SPILLED
+            c.spill = other.spill.clone()
+        }
+        return
+    }
+    if c.inline_len != VCLOCK_SPILLED && other.inline_len != VCLOCK_SPILLED {
+        let an: u64 = c.inline_len.to_u64()
+        let bn: u64 = other.inline_len.to_u64()
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        while i < an && j < bn {
+            let aa: u64 = c.inline_dots[i].actor
+            let ba: u64 = other.inline_dots[j].actor
+            if aa == ba {
+                if other.inline_dots[j].counter > c.inline_dots[i].counter {
+                    c.inline_dots[i].counter = other.inline_dots[j].counter
+                }
+                i += 1u64
+                j += 1u64
+            } else if aa < ba {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if j == bn {
+            return
+        }
+        if i == an && an + (bn - j) <= VCLOCK_INLINE_CAP {
+            let w: u64 = an
+            while j < bn {
+                c.inline_dots[w] = other.inline_dots[j]
+                w += 1u64
+                j += 1u64
+            }
+            c.inline_len = w.to_u8()
+            return
+        }
+        // Merge remaining inline elements into a stack buffer of 8; spill only if total > 4.
+        let tmp: [Dot; 8] = [ZERO_DOT; 8]
+        let k: u64 = 0u64
+        while k < i {
+            tmp[k] = c.inline_dots[k]
+            k += 1u64
+        }
+        while i < an && j < bn {
+            let da: Dot = c.inline_dots[i]
+            let db: Dot = other.inline_dots[j]
+            if da.actor == db.actor {
+                let max_c: u64 = if da.counter >= db.counter { da.counter } else { db.counter }
+                tmp[k] = Dot { actor: da.actor, counter: max_c }
+                i += 1u64
+                j += 1u64
+            } else if da.actor < db.actor {
+                tmp[k] = da
+                i += 1u64
+            } else {
+                tmp[k] = db
+                j += 1u64
+            }
+            k += 1u64
+        }
+        while i < an {
+            tmp[k] = c.inline_dots[i]
+            k += 1u64
+            i += 1u64
+        }
+        while j < bn {
+            tmp[k] = other.inline_dots[j]
+            k += 1u64
+            j += 1u64
+        }
+        if k <= VCLOCK_INLINE_CAP {
+            let m: u64 = 0u64
+            while m < k {
+                c.inline_dots[m] = tmp[m]
+                m += 1u64
+            }
+            c.inline_len = k.to_u8()
+        } else {
+            let v: Vec<Dot> = Vec.with_capacity<Dot>(k)
+            let m: u64 = 0u64
+            while m < k {
+                v.push(tmp[m])
+                m += 1u64
+            }
+            c.inline_dots = [ZERO_DOT; 4]
+            c.inline_len = VCLOCK_SPILLED
+            c.spill = move v
+        }
+        return
+    }
+    // In-place fast path when `c` is already spilled.
+    if c.inline_len == VCLOCK_SPILLED {
+        let an: u64 = c.spill.len()
+        let b: [Dot] = other.dots()
+        let bn: u64 = b.len
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        while i < an && j < bn {
+            let aa: u64 = c.spill[i].actor
+            let ba: u64 = b[j].actor
+            if aa == ba {
+                if b[j].counter > c.spill[i].counter {
+                    c.spill[i].counter = b[j].counter
+                }
+                i += 1u64
+                j += 1u64
+            } else if aa < ba {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if j == bn {
+            return
+        }
+        if i == an {
+            c.spill.reserve(bn - j)
+            while j < bn {
+                c.spill.push(b[j])
+                j += 1u64
+            }
+            return
+        }
+    }
+    vclock_merge_alloc(mut c, other)
 }
 
 /// Single-pass O(n + m) causal partial order comparison.
+@overflow(wrap)
 pub fn VClock.partial_cmp(a: VClock, b: VClock) -> ClockOrder {
-    let xs: [Dot] = a.dots.view_of()
-    let ys: [Dot] = b.dots.view_of()
+    let xs: [Dot] = a.dots()
+    let ys: [Dot] = b.dots()
     let an: u64 = xs.len
     let bn: u64 = ys.len
+    if an == 0u64 {
+        return if bn == 0u64 { ClockOrder.Equal } else { ClockOrder.Less }
+    }
+    if bn == 0u64 {
+        return ClockOrder.Greater
+    }
     let i: u64 = 0u64
     let j: u64 = 0u64
     let has_less: bool = false
@@ -289,19 +685,19 @@ pub fn VClock.partial_cmp(a: VClock, b: VClock) -> ClockOrder {
     while i < an && j < bn {
         let da: Dot = xs[i]
         let db: Dot = ys[j]
-        if da.actor < db.actor {
-            has_greater = true
-            i += 1u64
-        } else if db.actor < da.actor {
-            has_less = true
-            j += 1u64
-        } else {
+        if da.actor == db.actor {
             if da.counter < db.counter {
                 has_less = true
             } else if da.counter > db.counter {
                 has_greater = true
             }
             i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            has_greater = true
+            i += 1u64
+        } else {
+            has_less = true
             j += 1u64
         }
         if has_less && has_greater {
@@ -327,14 +723,82 @@ pub fn VClock.partial_cmp(a: VClock, b: VClock) -> ClockOrder {
 
 /// True iff `a` strictly causally dominates `b` (`a > b`).
 @inline
+@overflow(wrap)
 pub fn VClock.dominates(a: VClock, b: VClock) -> bool {
-    a.partial_cmp(b) is ClockOrder.Greater
+    let xs: [Dot] = a.dots()
+    let ys: [Dot] = b.dots()
+    let an: u64 = xs.len
+    let bn: u64 = ys.len
+    if an < bn || an == 0u64 {
+        return false
+    }
+    if bn == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let strict: bool = false
+    while i < an && j < bn {
+        let da: Dot = xs[i]
+        let db: Dot = ys[j]
+        if da.actor == db.actor {
+            if da.counter < db.counter {
+                return false
+            }
+            if da.counter > db.counter {
+                strict = true
+            }
+            i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            strict = true
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    if j < bn {
+        return false
+    }
+    strict || i < an
 }
 
 /// True iff `a` causally descends from `b` (`a >= b`, i.e., `Greater` or `Equal`).
 @inline
+@overflow(wrap)
 pub fn VClock.descends(a: VClock, b: VClock) -> bool {
-    a.partial_cmp(b) is ClockOrder.Greater | ClockOrder.Equal
+    if b.inline_len == 0u8 {
+        return true
+    }
+    if b.inline_len == 1u8 {
+        let d: Dot = b.inline_dots[0u64]
+        return a.get(d.actor) >= d.counter
+    }
+    let ys: [Dot] = b.dots()
+    let bn: u64 = ys.len
+    let xs: [Dot] = a.dots()
+    let an: u64 = xs.len
+    if an < bn {
+        return false
+    }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = xs[i]
+        let db: Dot = ys[j]
+        if da.actor == db.actor {
+            if da.counter < db.counter {
+                return false
+            }
+            i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    j == bn
 }
 
 /// True iff `a` and `b` have diverged (neither causally descends from the other).
@@ -345,111 +809,413 @@ pub fn VClock.is_concurrent(a: VClock, b: VClock) -> bool {
 
 /// Canonical total lexicographic ordering over active dots (for deterministic keys/sorting;
 /// NOT causal order — use `partial_cmp`/`dominates`/`descends` for causality).
+@overflow(wrap)
 pub fn VClock.lex_cmp(a: VClock, b: VClock) -> std.Ordering {
-    std.Ord.cmp(a.dots, b.dots)
+    let xs: [Dot] = a.dots()
+    let ys: [Dot] = b.dots()
+    let an: u64 = xs.len
+    let bn: u64 = ys.len
+    let lim: u64 = if an < bn { an } else { bn }
+    let i: u64 = 0u64
+    while i < lim {
+        let da: Dot = xs[i]
+        let db: Dot = ys[i]
+        if da.actor < db.actor {
+            return std.Ordering.Less
+        }
+        if da.actor > db.actor {
+            return std.Ordering.Greater
+        }
+        if da.counter < db.counter {
+            return std.Ordering.Less
+        }
+        if da.counter > db.counter {
+            return std.Ordering.Greater
+        }
+        i += 1u64
+    }
+    if an < bn {
+        std.Ordering.Less
+    } else if an > bn {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
 }
 
-/// Single-pass O(n + m) reset-remove: forgets any actor in `c` whose counter is `<= other.get(actor)`.
+/// Single-pass O(n + m) in-place reset-remove: forgets any actor in `c` whose counter is
+/// `<= other.get(actor)`. Performs zero heap allocations.
+@overflow(wrap)
 pub fn VClock.reset_remove(mut c: VClock, other: VClock) {
-    let an: u64 = c.dots.len()
-    let bn: u64 = other.dots.len()
-    if an == 0u64 || bn == 0u64 {
+    if c.inline_len == 0u8 || other.inline_len == 0u8 {
         return
     }
-    let out: Vec<Dot> = Vec.with_capacity<Dot>(an)
-    let a: [Dot] = c.dots.view_of()
-    let b: [Dot] = other.dots.view_of()
+    if c.inline_len == 1u8 {
+        let d: Dot = c.inline_dots[0u64]
+        if d.counter <= other.get(d.actor) {
+            c.inline_dots[0u64] = ZERO_DOT
+            c.inline_len = 0u8
+        }
+        return
+    }
+    let b: [Dot] = other.dots()
+    let bn: u64 = b.len
+    if c.inline_len != VCLOCK_SPILLED {
+        let an: u64 = c.inline_len.to_u64()
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        let w: u64 = 0u64
+        while i < an && j < bn {
+            let da: Dot = c.inline_dots[i]
+            let db: Dot = b[j]
+            if da.actor == db.actor {
+                if da.counter > db.counter {
+                    c.inline_dots[w] = da
+                    w += 1u64
+                }
+                i += 1u64
+                j += 1u64
+            } else if da.actor < db.actor {
+                c.inline_dots[w] = da
+                w += 1u64
+                i += 1u64
+            } else {
+                j += 1u64
+            }
+        }
+        while i < an {
+            c.inline_dots[w] = c.inline_dots[i]
+            w += 1u64
+            i += 1u64
+        }
+        let z: u64 = w
+        while z < an {
+            c.inline_dots[z] = ZERO_DOT
+            z += 1u64
+        }
+        c.inline_len = w.to_u8()
+        return
+    }
+    let an: u64 = c.spill.len()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let w: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = c.spill[i]
+        let db: Dot = b[j]
+        if da.actor == db.actor {
+            if da.counter > db.counter {
+                c.spill[w] = da
+                w += 1u64
+            }
+            i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            c.spill[w] = da
+            w += 1u64
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    while i < an {
+        c.spill[w] = c.spill[i]
+        w += 1u64
+        i += 1u64
+    }
+    if w <= VCLOCK_INLINE_CAP {
+        let k: u64 = 0u64
+        while k < w {
+            c.inline_dots[k] = c.spill[k]
+            k += 1u64
+        }
+        c.inline_len = w.to_u8()
+        c.spill = Vec.new<Dot>()
+    } else {
+        c.spill.truncate(w)
+    }
+}
+
+/// Helper: appends a dot (guaranteed strictly greater actor than existing) to `out`.
+@inline
+@overflow(wrap)
+priv fn vclock_push_sorted(mut out: VClock, d: Dot) {
+    if out.inline_len != VCLOCK_SPILLED {
+        let n: u64 = out.inline_len.to_u64()
+        if n < VCLOCK_INLINE_CAP {
+            out.inline_dots[n] = d
+            out.inline_len = (n + 1u64).to_u8()
+            return
+        }
+        let v: Vec<Dot> = Vec.with_capacity<Dot>(8u64)
+        v.push(out.inline_dots[0u64])
+        v.push(out.inline_dots[1u64])
+        v.push(out.inline_dots[2u64])
+        v.push(out.inline_dots[3u64])
+        v.push(d)
+        out.inline_dots = [ZERO_DOT; 4]
+        out.inline_len = VCLOCK_SPILLED
+        out.spill = move v
+    } else {
+        out.spill.push(d)
+    }
+}
+
+/// Single-pass O(n + m) construction returning only dots in `c` that strictly exceed `base`.
+/// Performs zero heap allocations when the result has `<= 4` dots.
+@overflow(wrap)
+pub fn VClock.clone_without(c: VClock, base: VClock) -> VClock {
+    if c.inline_len == 0u8 {
+        return VClock.new()
+    }
+    if base.inline_len == 0u8 {
+        return c.clone()
+    }
+    if c.inline_len == 1u8 {
+        let d: Dot = c.inline_dots[0u64]
+        return if d.counter > base.get(d.actor) { VClock.from_dot(d) } else { VClock.new() }
+    }
+    let a: [Dot] = c.dots()
+    let b: [Dot] = base.dots()
+    let an: u64 = a.len
+    let bn: u64 = b.len
+    let out: VClock = VClock.new()
     let i: u64 = 0u64
     let j: u64 = 0u64
     while i < an && j < bn {
         let da: Dot = a[i]
         let db: Dot = b[j]
-        if da.actor < db.actor {
-            out.push(da)
-            i += 1u64
-        } else if db.actor < da.actor {
-            j += 1u64
-        } else {
+        if da.actor == db.actor {
             if da.counter > db.counter {
-                out.push(da)
+                vclock_push_sorted(mut out, da)
             }
             i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            vclock_push_sorted(mut out, da)
+            i += 1u64
+        } else {
             j += 1u64
         }
     }
     while i < an {
-        out.push(a[i])
+        vclock_push_sorted(mut out, a[i])
         i += 1u64
     }
-    c.dots = move out
-}
-
-/// Returns a new clock containing only dots in `c` that strictly exceed `base`.
-pub fn VClock.clone_without(c: VClock, base: VClock) -> VClock {
-    let out: VClock = c.clone()
-    out.reset_remove(base)
     out
 }
 
 /// Single-pass O(n + m) exact intersection: keeps dots with identical `(actor, counter)` in both clocks.
+@overflow(wrap)
 pub fn VClock.intersection(a: VClock, b: VClock) -> VClock {
-    let xs: [Dot] = a.dots.view_of()
-    let ys: [Dot] = b.dots.view_of()
+    let xs: [Dot] = a.dots()
+    let ys: [Dot] = b.dots()
     let an: u64 = xs.len
     let bn: u64 = ys.len
-    let cap: u64 = if an < bn { an } else { bn }
-    let out: Vec<Dot> = Vec.with_capacity<Dot>(cap)
+    let out: VClock = VClock.new()
     let i: u64 = 0u64
     let j: u64 = 0u64
     while i < an && j < bn {
         let da: Dot = xs[i]
         let db: Dot = ys[j]
-        if da.actor < db.actor {
-            i += 1u64
-        } else if db.actor < da.actor {
-            j += 1u64
-        } else {
+        if da.actor == db.actor {
             if da.counter == db.counter {
-                out.push(da)
+                vclock_push_sorted(mut out, da)
             }
             i += 1u64
             j += 1u64
+        } else if da.actor < db.actor {
+            i += 1u64
+        } else {
+            j += 1u64
         }
     }
-    VClock { dots: move out }
+    out
 }
 
-/// Single-pass O(n + m) greatest lower bound (meet): keeps the pointwise minimum counter per actor.
-pub fn VClock.glb(mut c: VClock, other: VClock) {
-    let an: u64 = c.dots.len()
-    let bn: u64 = other.dots.len()
-    if an == 0u64 || bn == 0u64 {
-        c.dots.clear()
-        return
+/// Single-pass fused Orswot element-clock merge:
+/// replaces `c1` with `intersection(c1, c2) ⊔ (c2 \ s_clk) ⊔ (c1 \ o_clk)` and returns `!c1.is_empty()`.
+/// Avoids all intermediate `VClock` clones and runs in zero heap allocations when result has `<= 4` dots.
+@overflow(wrap)
+priv fn vclock_orswot_merge_in_place(
+    mut c1: VClock,
+    c2: VClock,
+    s_clk: VClock,
+    o_clk: VClock,
+) -> bool {
+    // Fast path: identical per-element clocks keep all dots untouched!
+    if c1 == c2 {
+        return c1.inline_len != 0u8
     }
-    let cap: u64 = if an < bn { an } else { bn }
-    let out: Vec<Dot> = Vec.with_capacity<Dot>(cap)
-    let a: [Dot] = c.dots.view_of()
-    let b: [Dot] = other.dots.view_of()
+    // Single-dot in-place fast path (avoids constructing a temporary `VClock`).
+    if c1.inline_len == 1u8 && c2.inline_len == 1u8 {
+        let d1: Dot = c1.inline_dots[0u64]
+        let d2: Dot = c2.inline_dots[0u64]
+        if d1.actor == d2.actor {
+            let t1: u64 = if d1.counter > o_clk.get(d1.actor) { d1.counter } else { 0u64 }
+            let t2: u64 = if d2.counter > s_clk.get(d2.actor) { d2.counter } else { 0u64 }
+            let best: u64 = if t1 >= t2 { t1 } else { t2 }
+            if best > 0u64 {
+                c1.inline_dots[0u64].counter = best
+                return true
+            }
+            c1.inline_dots[0u64] = ZERO_DOT
+            c1.inline_len = 0u8
+            return false
+        }
+        let k1: bool = d1.counter > o_clk.get(d1.actor)
+        let k2: bool = d2.counter > s_clk.get(d2.actor)
+        if k1 && k2 {
+            if d1.actor < d2.actor {
+                c1.inline_dots[0u64] = d1
+                c1.inline_dots[1u64] = d2
+            } else {
+                c1.inline_dots[0u64] = d2
+                c1.inline_dots[1u64] = d1
+            }
+            c1.inline_len = 2u8
+            return true
+        }
+        if k1 {
+            return true
+        }
+        if k2 {
+            c1.inline_dots[0u64] = d2
+            return true
+        }
+        c1.inline_dots[0u64] = ZERO_DOT
+        c1.inline_len = 0u8
+        return false
+    }
+    let xs: [Dot] = c1.dots()
+    let ys: [Dot] = c2.dots()
+    let an: u64 = xs.len
+    let bn: u64 = ys.len
+    let out: VClock = VClock.new()
     let i: u64 = 0u64
     let j: u64 = 0u64
     while i < an && j < bn {
-        let da: Dot = a[i]
-        let db: Dot = b[j]
-        if da.actor < db.actor {
-            i += 1u64
-        } else if db.actor < da.actor {
-            j += 1u64
-        } else {
-            let min_c: u64 = if da.counter <= db.counter { da.counter } else { db.counter }
-            if min_c > 0u64 {
-                out.push(Dot { actor: da.actor, counter: min_c })
+        let da: Dot = xs[i]
+        let db: Dot = ys[j]
+        if da.actor == db.actor {
+            if da.counter == db.counter {
+                vclock_push_sorted(mut out, da)
+            } else {
+                let t1: u64 = if da.counter > o_clk.get(da.actor) { da.counter } else { 0u64 }
+                let t2: u64 = if db.counter > s_clk.get(db.actor) { db.counter } else { 0u64 }
+                let best: u64 = if t1 >= t2 { t1 } else { t2 }
+                if best > 0u64 {
+                    vclock_push_sorted(mut out, Dot { actor: da.actor, counter: best })
+                }
             }
             i += 1u64
             j += 1u64
+        } else if da.actor < db.actor {
+            if da.counter > o_clk.get(da.actor) {
+                vclock_push_sorted(mut out, da)
+            }
+            i += 1u64
+        } else {
+            if db.counter > s_clk.get(db.actor) {
+                vclock_push_sorted(mut out, db)
+            }
+            j += 1u64
         }
     }
-    c.dots = move out
+    while i < an {
+        let da: Dot = xs[i]
+        if da.counter > o_clk.get(da.actor) {
+            vclock_push_sorted(mut out, da)
+        }
+        i += 1u64
+    }
+    while j < bn {
+        let db: Dot = ys[j]
+        if db.counter > s_clk.get(db.actor) {
+            vclock_push_sorted(mut out, db)
+        }
+        j += 1u64
+    }
+    let alive: bool = out.inline_len != 0u8
+    c1 = move out
+    alive
+}
+
+/// Single-pass O(n + m) in-place greatest lower bound (meet): keeps the pointwise minimum counter
+/// per actor with zero heap allocations.
+@overflow(wrap)
+pub fn VClock.glb(mut c: VClock, other: VClock) {
+    if c.inline_len == 0u8 {
+        return
+    }
+    if other.inline_len == 0u8 {
+        c = VClock.new()
+        return
+    }
+    let b: [Dot] = other.dots()
+    let bn: u64 = b.len
+    if c.inline_len != VCLOCK_SPILLED {
+        let an: u64 = c.inline_len.to_u64()
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        let w: u64 = 0u64
+        while i < an && j < bn {
+            let da: Dot = c.inline_dots[i]
+            let db: Dot = b[j]
+            if da.actor == db.actor {
+                let min_c: u64 = if da.counter <= db.counter { da.counter } else { db.counter }
+                if min_c > 0u64 {
+                    c.inline_dots[w] = Dot { actor: da.actor, counter: min_c }
+                    w += 1u64
+                }
+                i += 1u64
+                j += 1u64
+            } else if da.actor < db.actor {
+                i += 1u64
+            } else {
+                j += 1u64
+            }
+        }
+        let z: u64 = w
+        while z < an {
+            c.inline_dots[z] = ZERO_DOT
+            z += 1u64
+        }
+        c.inline_len = w.to_u8()
+        return
+    }
+    let an: u64 = c.spill.len()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let w: u64 = 0u64
+    while i < an && j < bn {
+        let da: Dot = c.spill[i]
+        let db: Dot = b[j]
+        if da.actor == db.actor {
+            let min_c: u64 = if da.counter <= db.counter { da.counter } else { db.counter }
+            if min_c > 0u64 {
+                c.spill[w] = Dot { actor: da.actor, counter: min_c }
+                w += 1u64
+            }
+            i += 1u64
+            j += 1u64
+        } else if da.actor < db.actor {
+            i += 1u64
+        } else {
+            j += 1u64
+        }
+    }
+    if w <= VCLOCK_INLINE_CAP {
+        let k: u64 = 0u64
+        while k < w {
+            c.inline_dots[k] = c.spill[k]
+            k += 1u64
+        }
+        c.inline_len = w.to_u8()
+        c.spill = Vec.new<Dot>()
+    } else {
+        c.spill.truncate(w)
+    }
 }
 
 /// Internal wrapper providing canonical total `std.Ord` on `VClock` for `BTreeMap` keys
@@ -604,33 +1370,35 @@ pub fn DotContext.insert(mut ctx: DotContext, d: Dot) {
     vec_insert_dot(mut ctx.cloud, lo, d)
 }
 
-/// Absorbs all contiguous dots from `cloud` into `clock` and drops subsumed dots in one pass.
+/// Absorbs all contiguous dots from `cloud` into `clock` and drops subsumed dots in place.
+@overflow(wrap)
 pub fn DotContext.compact(mut ctx: DotContext) {
     let n: u64 = ctx.cloud.len()
     if n == 0u64 {
         return
     }
-    let kept: Vec<Dot> = Vec.with_capacity<Dot>(n)
-    let ds: [Dot] = ctx.cloud.view_of()
-    for i in 0..n {
-        let d: Dot = ds[i]
-        if d.counter == 0u64 {
-            // Skip zero counters
-        } else {
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let d: Dot = ctx.cloud[i]
+        if d.counter != 0u64 {
             let cur: u64 = ctx.clock.get(d.actor)
             if d.counter <= cur {
                 // Already subsumed by contiguous prefix
             } else if cur < std.u64.MAX && d.counter == cur + 1u64 {
                 ctx.clock.apply(d)
             } else {
-                kept.push(d)
+                ctx.cloud[w] = d
+                w += 1u64
             }
         }
+        i += 1u64
     }
-    ctx.cloud = move kept
+    ctx.cloud.truncate(w)
 }
 
 /// Join-semilattice merge of two `DotContext`s: merges clocks, unions clouds, and compacts.
+@overflow(wrap)
 pub fn DotContext.merge(mut ctx: DotContext, other: DotContext) {
     ctx.clock.merge(other.clock)
     let an: u64 = ctx.cloud.len()

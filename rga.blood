@@ -271,8 +271,9 @@ pub fn RgaText.insert_str(mut r: RgaText, index: u64, text: str, actor: u64) -> 
         return Vec.new<RgaOp>()
     }
     let (parent, start_pos): (OpId, u64) = rga_find_insert_anchor(r, index)
-    let batch: Vec<RgaNode> = Vec.new<RgaNode>()
-    let ops: Vec<RgaOp> = Vec.new<RgaOp>()
+    let est: u64 = text.len()
+    let batch: Vec<RgaNode> = Vec.with_capacity<RgaNode>(est)
+    let ops: Vec<RgaOp> = Vec.with_capacity<RgaOp>(est)
     let prev: OpId = parent
     for ch in text.chars() {
         r.clock = r.clock.saturating_add(1u64)

@@ -58,11 +58,10 @@ pub fn GCounter.inc_op(g: GCounter, actor: u64, delta: u64) -> Dot {
     Dot.new(actor, g.inner.get(actor).saturating_add(delta))
 }
 
-/// Increments `actor`'s count by `delta` in place and returns the witnessing `Dot`.
+/// Increments `actor`'s count by `delta` in place in a single lookup and returns the witnessing `Dot`.
+@inline
 pub fn GCounter.inc(mut g: GCounter, actor: u64, delta: u64) -> Dot {
-    let op: Dot = g.inc_op(actor, delta)
-    g.inner.apply(op)
-    op
+    vclock_add_mut(mut g.inner, actor, delta)
 }
 
 /// Increments `actor`'s count by `1` in place and returns the witnessing `Dot`.
@@ -77,16 +76,19 @@ pub fn GCounter.apply(mut g: GCounter, op: Dot) {
 }
 
 /// Exact 128-bit unsigned sum `(lo, hi)` across all actors using branchless `carrying_add`.
+@overflow(wrap)
 pub fn GCounter.read_u128(g: GCounter) -> (u64, u64) {
     let ds: [Dot] = g.inner.dots()
     let lo: u64 = 0u64
     let hi: u64 = 0u64
-    for i in 0..ds.len {
+    let i: u64 = 0u64
+    while i < ds.len {
         let (next_lo, carry): (u64, bool) = lo.carrying_add(ds[i].counter, false)
         lo = next_lo
         if carry {
             hi = hi.saturating_add(1u64)
         }
+        i += 1u64
     }
     (lo, hi)
 }
@@ -209,12 +211,14 @@ pub fn PNCounter.dec_op(c: PNCounter, actor: u64, delta: u64) -> PnOp {
 }
 
 /// Increments `c` by `delta` for `actor` in place and returns the witnessing `PnOp`.
+@inline
 pub fn PNCounter.inc(mut c: PNCounter, actor: u64, delta: u64) -> PnOp {
     let dot: Dot = c.pos.inc(actor, delta)
     PnOp { dot, dir: PnDir.Pos }
 }
 
 /// Decrements `c` by `delta` for `actor` in place and returns the witnessing `PnOp`.
+@inline
 pub fn PNCounter.dec(mut c: PNCounter, actor: u64, delta: u64) -> PnOp {
     let dot: Dot = c.neg.inc(actor, delta)
     PnOp { dot, dir: PnDir.Neg }
@@ -311,8 +315,8 @@ pub fn PNCounter.delta(c: PNCounter, since_pos: VClock, since_neg: VClock) -> PN
 /// Returns a minimal delta-state `PNCounter` relative to another replica `other`.
 pub fn PNCounter.delta_from(c: PNCounter, other: PNCounter) -> PNCounter {
     PNCounter {
-        pos: c.pos.delta(other.pos.clock()),
-        neg: c.neg.delta(other.neg.clock()),
+        pos: c.pos.delta(other.pos.clock_view()),
+        neg: c.neg.delta(other.neg.clock_view()),
     }
 }
 

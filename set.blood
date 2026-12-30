@@ -1,9 +1,10 @@
 /// Set CRDTs: `GSet<T>` (Grow-only Set), `TwoPSet<T>` (Two-Phase Set with tombstones),
 /// and `Orswot<T>` (Observed-Remove Set Without Tombstones — Riak / `rust-crdt` semantics
-/// with add-wins bias, deferred out-of-order removals, and O((N+M) log(N+M)) merge & validation).
+/// with add-wins bias, deferred out-of-order removals, and single-pass O(N + M) in-place merge).
 ///
-/// All set structures use `std.BTreeSet` / `std.BTreeMap` internally for deterministic
-/// canonical iteration order, O(log N) operations, and zero HashDoS surface under `caps: []`.
+/// `Orswot<T>` stores canonical sorted parallel arrays (`keys: Vec<T>`, `clocks: Vec<VClock>`)
+/// with inline small-buffer `VClock`s, eliminating per-element heap allocations and giving
+/// O(log N) lookup, O(N) `read()`, and single-pass O(N + M) merge with zero HashDoS surface.
 namespace crdt
 
 // ---------------------------------------------------------------------------
@@ -158,12 +159,21 @@ pub fn TwoPSet.len<T: std.Ord>(s: TwoPSet<T>) -> u64 {
 
 /// True iff no live elements remain.
 pub fn TwoPSet.is_empty<T: std.Ord>(s: TwoPSet<T>) -> bool {
-    s.len() == 0u64
+    if s.adds.is_empty() {
+        return true
+    }
+    let has_live: bool = false
+    s.adds.for_each { elem =>
+        if !has_live && !s.removes.contains(elem) {
+            has_live = true
+        }
+    }
+    !has_live
 }
 
 /// Returns all live elements (`adds \ removes`) in canonical ascending `std.Ord` order.
 pub fn TwoPSet.read<T: std.Ord + std.Clone>(s: TwoPSet<T>) -> Vec<T> {
-    let out: Vec<T> = Vec.new<T>()
+    let out: Vec<T> = Vec.with_capacity<T>(s.adds.len())
     s.adds.for_each { elem =>
         if !s.removes.contains(elem) {
             out.push(elem.clone())
@@ -206,29 +216,49 @@ priv struct DotOwner<T> {
     second: Option<T>,
 }
 
+/// Internal deferred removal entry sorted canonically by `clock` (`VClock.lex_cmp`).
+priv struct OrswotDeferred<T> {
+    clock: VClock,
+    members: std.BTreeSet<T>,
+}
+
+impl<T: std.Eq> std.Eq for OrswotDeferred<T> {
+    fn eq(a: Self, b: Self) -> bool {
+        a.clock == b.clock && a.members == b.members
+    }
+}
+
+impl<T: std.Show> std.Show for OrswotDeferred<T> {
+    fn show(d: Self, mut out: str) {
+        std.Show.show(d.clock, mut out)
+        out.push(": ")
+        std.Show.show(d.members, mut out)
+    }
+}
+
 /// Add-wins Observed-Remove Set Without Tombstones (`Orswot<T>`).
 ///
-/// Tracks per-element causal clocks alongside an aggregate set `clock` and a map of
-/// `deferred` removals received ahead of their corresponding adds.
+/// Tracks per-element causal clocks in parallel sorted arrays (`keys`, `clocks`) alongside an
+/// aggregate set `clock` and compact `deferred` removals received ahead of their corresponding adds.
 pub struct Orswot<T> {
     priv clock: VClock,
-    priv entries: std.BTreeMap<T, VClock>,
-    priv deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>>,
+    priv keys: Vec<T>,
+    priv clocks: Vec<VClock>,
+    priv deferred: Vec<OrswotDeferred<T>>,
 }
 
 impl<T> std.Default for Orswot<T> {
     fn default() -> Self {
-        Orswot {
-            clock: VClock.new(),
-            entries: std.BTreeMap.new<T, VClock>(),
-            deferred: std.BTreeMap.new<ClockKey, std.BTreeSet<T>>(),
-        }
+        Orswot.new<T>()
     }
 }
 
 impl<T: std.Eq> std.Eq for Orswot<T> {
     fn eq(a: Self, b: Self) -> bool {
-        a.clock == b.clock && a.entries == b.entries && a.deferred == b.deferred
+        a.clock == b.clock
+            && a.keys == b.keys
+            && a.clocks == b.clocks
+            && a.deferred == b.deferred
     }
 }
 
@@ -236,30 +266,92 @@ impl<T: std.Show> std.Show for Orswot<T> {
     fn show(s: Self, mut out: str) {
         out.push("Orswot(clock: ")
         std.Show.show(s.clock, mut out)
-        out.push(", entries: ")
-        std.Show.show(s.entries, mut out)
-        out.push(", deferred: ")
+        out.push(", entries: {")
+        let n: u64 = s.keys.len()
+        for i in 0..n {
+            if i > 0u64 {
+                out.push(", ")
+            }
+            std.Show.show(s.keys[i], mut out)
+            out.push(": ")
+            std.Show.show(s.clocks[i], mut out)
+        }
+        out.push("}, deferred: ")
         std.Show.show(s.deferred, mut out)
         out.push(")")
     }
 }
 
-/// Constructs an empty `Orswot<T>`.
-pub fn Orswot.new<T>() -> Orswot<T> {
-    Orswot {
-        clock: VClock.new(),
-        entries: std.BTreeMap.new<T, VClock>(),
-        deferred: std.BTreeMap.new<ClockKey, std.BTreeSet<T>>(),
+/// Binary search for `elem` in a strictly ascending slice `keys: [T]`.
+/// Returns `(true, idx)` if found, or `(false, insert_pos)` if absent.
+@inline
+@overflow(wrap)
+priv fn orswot_find<T: std.Ord>(keys: [T], elem: T) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match std.Ord.cmp(keys[mid], elem) {
+            std.Ordering.Less => lo = mid + 1u64,
+            std.Ordering.Greater => hi = mid,
+            std.Ordering.Equal => return (true, mid),
+        }
+    }
+    (false, lo)
+}
+
+/// Inserts `x` at `idx <= v.len()` in place without failing or cloning.
+@inline
+@overflow(wrap)
+priv fn vec_insert_move<T>(mut v: Vec<T>, idx: u64, move x: T) {
+    let n: u64 = v.len()
+    v.push(move x)
+    if idx < n {
+        let k: u64 = n
+        while k > idx {
+            v.swap(k - 1u64, k)
+            k -= 1u64
+        }
     }
 }
 
-/// Internal constructor used by `codec`.
-priv fn orswot_from_parts<T>(
+/// Removes and discards the item at `idx < v.len()` in place, preserving order.
+@inline
+@overflow(wrap)
+priv fn vec_remove_discard<T>(mut v: Vec<T>, idx: u64) {
+    let _ = v.try_remove(idx)
+}
+
+/// Constructs an empty `Orswot<T>`.
+@inline
+pub fn Orswot.new<T>() -> Orswot<T> {
+    Orswot {
+        clock: VClock.new(),
+        keys: Vec.new<T>(),
+        clocks: Vec.new<VClock>(),
+        deferred: Vec.new<OrswotDeferred<T>>(),
+    }
+}
+
+/// Internal constructor used by `codec` after validating strictly sorted keys and deferred clocks.
+priv fn orswot_from_sorted_parts<T>(
     move clock: VClock,
-    move entries: std.BTreeMap<T, VClock>,
-    move deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>>,
+    move keys: Vec<T>,
+    move clocks: Vec<VClock>,
+    move deferred: Vec<OrswotDeferred<T>>,
 ) -> Orswot<T> {
-    Orswot { clock: move clock, entries: move entries, deferred: move deferred }
+    Orswot {
+        clock: move clock,
+        keys: move keys,
+        clocks: move clocks,
+        deferred: move deferred,
+    }
+}
+
+/// Internal helper for `codec` to construct an `OrswotDeferred<T>`.
+@inline
+priv fn orswot_deferred_new<T>(move clock: VClock, move members: std.BTreeSet<T>) -> OrswotDeferred<T> {
+    OrswotDeferred { clock: move clock, members: move members }
 }
 
 /// Returns a snapshot of the aggregate causal clock of `s`.
@@ -277,13 +369,13 @@ pub fn Orswot.clock_view<T>(s: Orswot<T>) -> view VClock {
 /// Number of currently live members.
 @inline
 pub fn Orswot.len<T>(s: Orswot<T>) -> u64 {
-    s.entries.len()
+    s.keys.len()
 }
 
 /// True iff the set currently has no live members.
 @inline
 pub fn Orswot.is_empty<T>(s: Orswot<T>) -> bool {
-    s.entries.is_empty()
+    s.keys.is_empty()
 }
 
 /// Number of deferred removal groups waiting for causal catch-up.
@@ -294,34 +386,42 @@ pub fn Orswot.deferred_len<T>(s: Orswot<T>) -> u64 {
 
 /// Internal access for `codec` encoding of entries.
 priv fn orswot_for_each_entry<T>(s: Orswot<T>, f: |T, VClock| -> ()) {
-    s.entries.for_each(f)
+    let n: u64 = s.keys.len()
+    for i in 0..n {
+        f(s.keys[i], s.clocks[i])
+    }
 }
 
 /// Internal access for `codec` encoding of deferred removals.
 priv fn orswot_for_each_deferred<T>(s: Orswot<T>, f: |VClock, std.BTreeSet<T>| -> ()) {
-    s.deferred.for_each { ck, members =>
-        f(ck.clock, members)
+    let n: u64 = s.deferred.len()
+    for i in 0..n {
+        f(s.deferred[i].clock, s.deferred[i].members)
     }
 }
 
 /// True iff `elem` is currently present in `s`.
 @inline
 pub fn Orswot.contains<T: std.Ord>(s: Orswot<T>, elem: T) -> bool {
-    s.entries.contains(elem)
+    let (found, _): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    found
 }
 
 /// Checks membership of `elem` and returns its exact `ReadCtx<bool>` (`rm_clock` holds only
 /// `elem`'s own witnessing dots so removing `elem` does not affect unrelated members).
 pub fn Orswot.contains_ctx<T: std.Ord>(s: Orswot<T>, elem: T) -> ReadCtx<bool> {
-    match s.entries.get_cloned(elem) {
-        .Some(mc) => ReadCtx { add_clock: s.clock.clone(), rm_clock: move mc, val: true },
-        .None => ReadCtx { add_clock: s.clock.clone(), rm_clock: VClock.new(), val: false },
+    let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    if found {
+        ReadCtx { add_clock: s.clock.clone(), rm_clock: s.clocks[idx].clone(), val: true }
+    } else {
+        ReadCtx { add_clock: s.clock.clone(), rm_clock: VClock.new(), val: false }
     }
 }
 
 /// Returns all live elements in canonical ascending `std.Ord` order.
+@inline
 pub fn Orswot.read<T: std.Clone>(s: Orswot<T>) -> Vec<T> {
-    s.entries.keys_cloned()
+    s.keys.clone()
 }
 
 /// Returns all live elements together with the set's causal `ReadCtx`.
@@ -329,7 +429,7 @@ pub fn Orswot.read_with_ctx<T: std.Clone>(s: Orswot<T>) -> ReadCtx<Vec<T>> {
     ReadCtx {
         add_clock: s.clock.clone(),
         rm_clock: s.clock.clone(),
-        val: s.entries.keys_cloned(),
+        val: s.keys.clone(),
     }
 }
 
@@ -375,6 +475,7 @@ pub fn Orswot.validate_op<T>(s: Orswot<T>, op: OrswotOp<T>) fails { DotRange } {
 }
 
 /// Helper: records `members` into `s.deferred` under `clock`, unioning if `clock` already exists.
+@overflow(wrap)
 priv fn orswot_defer_set<T: std.Ord + std.Clone>(
     mut s: Orswot<T>,
     clock: VClock,
@@ -383,18 +484,26 @@ priv fn orswot_defer_set<T: std.Ord + std.Clone>(
     if members.is_empty() {
         return
     }
-    let ck: ClockKey = ClockKey { clock: clock.clone() }
-    match s.deferred.remove(ck.clone()) {
-        .Some(existing) => {
-            members.for_each { m =>
-                let _ = existing.insert(m.clone())
+    let lo: u64 = 0u64
+    let hi: u64 = s.deferred.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match VClock.lex_cmp(s.deferred[mid].clock, clock) {
+            std.Ordering.Less => lo = mid + 1u64,
+            std.Ordering.Greater => hi = mid,
+            std.Ordering.Equal => {
+                members.for_each { m =>
+                    let _ = s.deferred[mid].members.insert(m.clone())
+                }
+                return
             }
-            s.deferred.insert(move ck, move existing)
-        }
-        .None => {
-            s.deferred.insert(move ck, members.clone())
         }
     }
+    vec_insert_move<OrswotDeferred<T>>(
+        mut s.deferred,
+        lo,
+        OrswotDeferred { clock: clock.clone(), members: members.clone() },
+    )
 }
 
 /// Helper: applies a removal of `members` witnessed by `clock`, deferring when `clock` is ahead
@@ -405,12 +514,12 @@ priv fn orswot_apply_rm_set<T: std.Ord + std.Clone>(
     clock: VClock,
 ) {
     members.for_each { member =>
-        if s.entries.get_cloned(member) is .Some(mc) {
-            mc.reset_remove(clock)
-            if mc.is_empty() {
-                let _ = s.entries.remove(member)
-            } else {
-                s.entries.insert(member.clone(), move mc)
+        let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), member)
+        if found {
+            s.clocks[idx].reset_remove(clock)
+            if s.clocks[idx].is_empty() {
+                vec_remove_discard<T>(mut s.keys, idx)
+                vec_remove_discard<VClock>(mut s.clocks, idx)
             }
         }
     }
@@ -421,33 +530,40 @@ priv fn orswot_apply_rm_set<T: std.Ord + std.Clone>(
 }
 
 /// Re-applies all deferred removals after `s.clock` advances, pruning any now subsumed.
+@overflow(wrap)
 priv fn orswot_apply_deferred<T: std.Ord + std.Clone>(mut s: Orswot<T>) {
-    if s.deferred.is_empty() {
+    let dn: u64 = s.deferred.len()
+    if dn == 0u64 {
         return
     }
-    let next_deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>> = std.BTreeMap.new<ClockKey, std.BTreeSet<T>>()
-    s.deferred.for_each { ck, members =>
-        members.for_each { member =>
-            if s.entries.get_cloned(member) is .Some(mc) {
-                mc.reset_remove(ck.clock)
-                if mc.is_empty() {
-                    let _ = s.entries.remove(member)
-                } else {
-                    s.entries.insert(member.clone(), move mc)
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dn {
+        let dclock: VClock = s.deferred[i].clock.clone()
+        s.deferred[i].members.for_each { member =>
+            let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), member)
+            if found {
+                s.clocks[idx].reset_remove(dclock)
+                if s.clocks[idx].is_empty() {
+                    vec_remove_discard<T>(mut s.keys, idx)
+                    vec_remove_discard<VClock>(mut s.clocks, idx)
                 }
             }
         }
-        let ord: ClockOrder = ck.clock.partial_cmp(s.clock)
-        if ord is ClockOrder.Concurrent | ClockOrder.Greater {
-            if !members.is_empty() {
-                next_deferred.insert(ck.clone(), members.clone())
+        let ord: ClockOrder = dclock.partial_cmp(s.clock)
+        let keep: bool = (ord is ClockOrder.Concurrent | ClockOrder.Greater) && !s.deferred[i].members.is_empty()
+        if keep {
+            if w != i {
+                s.deferred.swap(w, i)
             }
+            w += 1u64
         }
+        i += 1u64
     }
-    s.deferred = move next_deferred
+    s.deferred.truncate(w)
 }
 
-/// Applies an `OrswotOp<T>` idempotently (updating `clock`, `entries`, and `deferred`).
+/// Applies an `OrswotOp<T>` idempotently (updating `clock`, entries, and `deferred`).
 pub fn Orswot.apply<T: std.Ord + std.Clone>(mut s: Orswot<T>, move op: OrswotOp<T>) {
     match move op {
         OrswotOp.Add { dot, members } => {
@@ -455,18 +571,18 @@ pub fn Orswot.apply<T: std.Ord + std.Clone>(mut s: Orswot<T>, move op: OrswotOp<
                 return
             }
             for member in move members {
-                match s.entries.remove(member.clone()) {
-                    .Some(mc) => {
-                        mc.apply(dot)
-                        s.entries.insert(move member, move mc)
-                    }
-                    .None => {
-                        s.entries.insert(move member, VClock.from_dot(dot))
-                    }
+                let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), member)
+                if found {
+                    s.clocks[idx].apply(dot)
+                } else {
+                    vec_insert_move<T>(mut s.keys, idx, move member)
+                    vec_insert_move<VClock>(mut s.clocks, idx, VClock.from_dot(dot))
                 }
             }
             s.clock.apply(dot)
-            orswot_apply_deferred<T>(mut s)
+            if !s.deferred.is_empty() {
+                orswot_apply_deferred<T>(mut s)
+            }
         }
         OrswotOp.Rm { clock, members } => {
             let mset: std.BTreeSet<T> = std.BTreeSet.new<T>()
@@ -480,27 +596,73 @@ pub fn Orswot.apply<T: std.Ord + std.Clone>(mut s: Orswot<T>, move op: OrswotOp<
 
 /// Adds `elem` in place using an explicit causal `AddCtx`.
 pub fn Orswot.add<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, ctx: AddCtx) {
-    let op: OrswotOp<T> = s.add_op(move elem, ctx)
-    s.apply(move op)
+    let dot: Dot = ctx.dot
+    if dot.counter == 0u64 || s.clock.get(dot.actor) >= dot.counter {
+        return
+    }
+    let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    if found {
+        s.clocks[idx].apply(dot)
+    } else {
+        vec_insert_move<T>(mut s.keys, idx, move elem)
+        vec_insert_move<VClock>(mut s.clocks, idx, VClock.from_dot(dot))
+    }
+    s.clock.apply(dot)
+    if !s.deferred.is_empty() {
+        orswot_apply_deferred<T>(mut s)
+    }
 }
 
 /// Removes `elem` in place using an explicit causal `RmCtx`.
 pub fn Orswot.rm<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, ctx: RmCtx) {
-    let op: OrswotOp<T> = s.rm_op(move elem, ctx)
-    s.apply(move op)
+    let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    if found {
+        s.clocks[idx].reset_remove(ctx.clock)
+        if s.clocks[idx].is_empty() {
+            vec_remove_discard<T>(mut s.keys, idx)
+            vec_remove_discard<VClock>(mut s.clocks, idx)
+        }
+    }
+    let ord: ClockOrder = ctx.clock.partial_cmp(s.clock)
+    if ord is ClockOrder.Concurrent | ClockOrder.Greater {
+        let mset: std.BTreeSet<T> = std.BTreeSet.new<T>()
+        let _ = mset.insert(move elem)
+        orswot_defer_set<T>(mut s, ctx.clock, mset)
+    }
 }
 
-/// Ergonomic insert: derives a fresh `AddCtx` for `actor` and adds `elem`.
+/// Ergonomic insert: advances `s.clock` for `actor` and adds `elem` in place with zero redundant clones.
 pub fn Orswot.insert<T: std.Ord + std.Clone>(mut s: Orswot<T>, move elem: T, actor: u64) {
-    let ctx: AddCtx = s.read_ctx().derive_add_ctx(actor)
-    s.add(move elem, ctx)
+    if s.clock.get(actor) == std.u64.MAX {
+        return
+    }
+    let dot: Dot = s.clock.inc_mut(actor)
+    let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    if found {
+        s.clocks[idx].apply(dot)
+    } else {
+        vec_insert_move<T>(mut s.keys, idx, move elem)
+        vec_insert_move<VClock>(mut s.clocks, idx, VClock.from_dot(dot))
+    }
+    if !s.deferred.is_empty() {
+        orswot_apply_deferred<T>(mut s)
+    }
 }
 
-/// Ergonomic remove: derives an exact `RmCtx` from `contains_ctx(elem)` and removes `elem`.
+/// Ergonomic remove: removes `elem` using its observed causal dots with zero unnecessary allocations.
 pub fn Orswot.remove<T: std.Ord + std.Clone + std.Storable>(mut s: Orswot<T>, elem: T) {
-    let ctx: RmCtx = s.contains_ctx(elem).derive_rm_ctx()
-    let copy: T = elem.clone()
-    s.rm(move copy, ctx)
+    let (found, idx): (bool, u64) = orswot_find<T>(s.keys.view_of(), elem)
+    if !found {
+        return
+    }
+    let _ = s.keys.try_remove(idx)
+    if s.clocks.try_remove(idx) is .Some(mc) {
+        if !s.clock.descends(mc) {
+            let mset: std.BTreeSet<T> = std.BTreeSet.new<T>()
+            let _ = mset.insert(elem.clone())
+            orswot_defer_set<T>(mut s, mc, mset)
+        }
+    }
 }
 
 /// O((N + M) log(N + M)) symmetric validation ensuring no `Dot` was double-spent across
@@ -510,120 +672,276 @@ pub fn Orswot.validate_merge<T: std.Ord + std.Eq + std.Clone>(
     other: Orswot<T>,
 ) fails { OrswotValidation } {
     let seen: std.BTreeMap<Dot, DotOwner<T>> = std.BTreeMap.new<Dot, DotOwner<T>>()
-    s.entries.for_each { member, vc =>
-        let ds: [Dot] = vc.dots()
+    let an: u64 = s.keys.len()
+    for ei in 0..an {
+        let ds: [Dot] = s.clocks[ei].dots()
         for i in 0..ds.len {
             let d: Dot = ds[i]
             match seen.remove(d) {
                 .Some(owner) => {
-                    if owner.second is .None && !(owner.first == member) {
-                        seen.insert(d, DotOwner { first: owner.first, second: Option<T>.Some(member.clone()) })
+                    if owner.second is .None && !(owner.first == s.keys[ei]) {
+                        seen.insert(d, DotOwner { first: owner.first, second: Option<T>.Some(s.keys[ei].clone()) })
                     } else {
                         seen.insert(d, move owner)
                     }
                 }
                 .None => {
-                    seen.insert(d, DotOwner { first: member.clone(), second: Option<T>.None })
+                    seen.insert(d, DotOwner { first: s.keys[ei].clone(), second: Option<T>.None })
                 }
             }
         }
     }
-    let bad_dot: Option<Dot> = Option<Dot>.None
-    other.entries.for_each { other_member, other_vc =>
-        if bad_dot.is_none() {
-            let ds: [Dot] = other_vc.dots()
-            for i in 0..ds.len {
-                let d: Dot = ds[i]
-                if seen.get_view(d) is .Some(owner) {
-                    if !(owner.first == other_member) || owner.second.is_some() {
-                        bad_dot = Option<Dot>.Some(d)
-                        break
-                    }
+    let bn: u64 = other.keys.len()
+    for ej in 0..bn {
+        let ds: [Dot] = other.clocks[ej].dots()
+        for i in 0..ds.len {
+            let d: Dot = ds[i]
+            if seen.get_view(d) is .Some(owner) {
+                if !(owner.first == other.keys[ej]) || owner.second.is_some() {
+                    fail OrswotValidation.DoubleSpentDot { dot: d }
                 }
             }
         }
-    }
-    if bad_dot is .Some(d) {
-        fail OrswotValidation.DoubleSpentDot { dot: d }
     }
 }
 
-/// O((N + M) log(N + M)) join-semilattice merge with exact add-wins and deferred-removal handling.
+/// Single-pass O(N + M) join-semilattice merge with exact add-wins and deferred-removal handling.
+/// Runs zero-allocation in place whenever `other` contributes no surviving mid-array keys.
+@overflow(wrap)
 pub fn Orswot.merge<T: std.Ord + std.Clone + std.Storable>(mut s: Orswot<T>, other: Orswot<T>) {
-    let next_entries: std.BTreeMap<T, VClock> = std.BTreeMap.new<T, VClock>()
-    s.entries.for_each { entry, clock =>
-        match other.entries.get_view(entry) {
-            .Some(other_clock) => {
-                let common: VClock = VClock.intersection(clock, other_clock)
-                common.merge(other_clock.clone_without(s.clock))
-                common.merge(clock.clone_without(other.clock))
-                if !common.is_empty() {
-                    next_entries.insert(entry.clone(), move common)
-                }
-            }
-            .None => {
-                if !other.clock.descends(clock) {
-                    let kept: VClock = clock.clone_without(other.clock)
-                    if !kept.is_empty() {
-                        next_entries.insert(entry.clone(), move kept)
+    if other.clock.is_empty() && other.keys.is_empty() && other.deferred.is_empty() {
+        return
+    }
+    if s.clock.is_empty() && s.keys.is_empty() && s.deferred.is_empty() {
+        s.clock = other.clock.clone()
+        s.keys = other.keys.clone()
+        s.clocks = other.clocks.clone()
+        s.deferred = other.deferred.clone()
+        return
+    }
+    let an: u64 = s.keys.len()
+    let bn: u64 = other.keys.len()
+    let ok: [T] = other.keys.view_of()
+    let oc: [VClock] = other.clocks.view_of()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let w: u64 = 0u64
+    let need_rebuild: bool = false
+    let first_new_clk: VClock = VClock.new()
+
+    while i < an && j < bn {
+        match std.Ord.cmp(s.keys[i], ok[j]) {
+            std.Ordering.Equal => {
+                let alive: bool = vclock_orswot_merge_in_place(
+                    mut s.clocks[i],
+                    oc[j],
+                    s.clock,
+                    other.clock,
+                )
+                if alive {
+                    if w != i {
+                        s.keys.swap(w, i)
+                        s.clocks.swap(w, i)
                     }
+                    w += 1u64
+                }
+                i += 1u64
+                j += 1u64
+            }
+            std.Ordering.Less => {
+                s.clocks[i].reset_remove(other.clock)
+                if !s.clocks[i].is_empty() {
+                    if w != i {
+                        s.keys.swap(w, i)
+                        s.clocks.swap(w, i)
+                    }
+                    w += 1u64
+                }
+                i += 1u64
+            }
+            std.Ordering.Greater => {
+                let kept: VClock = oc[j].clone_without(s.clock)
+                if !kept.is_empty() {
+                    first_new_clk = move kept
+                    need_rebuild = true
+                    break
+                }
+                j += 1u64
+            }
+        }
+    }
+
+    if !need_rebuild {
+        while i < an {
+            s.clocks[i].reset_remove(other.clock)
+            if !s.clocks[i].is_empty() {
+                if w != i {
+                    s.keys.swap(w, i)
+                    s.clocks.swap(w, i)
+                }
+                w += 1u64
+            }
+            i += 1u64
+        }
+        s.keys.truncate(w)
+        s.clocks.truncate(w)
+        if j < bn {
+            s.keys.reserve(bn - j)
+            s.clocks.reserve(bn - j)
+        }
+        while j < bn {
+            let kept: VClock = oc[j].clone_without(s.clock)
+            if !kept.is_empty() {
+                s.keys.push(ok[j].clone())
+                s.clocks.push(move kept)
+            }
+            j += 1u64
+        }
+    } else {
+        // Linear O(N + M) two-pointer build seeded with already-processed `0..w` + `other[j]`.
+        let est: u64 = w + (an - i) + (bn - j)
+        let out_keys: Vec<T> = Vec.with_capacity<T>(est)
+        let out_clocks: Vec<VClock> = Vec.with_capacity<VClock>(est)
+        let k: u64 = 0u64
+        while k < w {
+            out_keys.push(s.keys[k].clone())
+            out_clocks.push(std.mem.replace(mut s.clocks[k], VClock.new()))
+            k += 1u64
+        }
+        out_keys.push(ok[j].clone())
+        out_clocks.push(move first_new_clk)
+        j += 1u64
+
+        while i < an && j < bn {
+            match std.Ord.cmp(s.keys[i], ok[j]) {
+                std.Ordering.Equal => {
+                    let alive: bool = vclock_orswot_merge_in_place(
+                        mut s.clocks[i],
+                        oc[j],
+                        s.clock,
+                        other.clock,
+                    )
+                    if alive {
+                        out_keys.push(s.keys[i].clone())
+                        out_clocks.push(std.mem.replace(mut s.clocks[i], VClock.new()))
+                    }
+                    i += 1u64
+                    j += 1u64
+                }
+                std.Ordering.Less => {
+                    s.clocks[i].reset_remove(other.clock)
+                    if !s.clocks[i].is_empty() {
+                        out_keys.push(s.keys[i].clone())
+                        out_clocks.push(std.mem.replace(mut s.clocks[i], VClock.new()))
+                    }
+                    i += 1u64
+                }
+                std.Ordering.Greater => {
+                    let kept: VClock = oc[j].clone_without(s.clock)
+                    if !kept.is_empty() {
+                        out_keys.push(ok[j].clone())
+                        out_clocks.push(move kept)
+                    }
+                    j += 1u64
                 }
             }
         }
-    }
-    other.entries.for_each { entry, other_clock =>
-        if !s.entries.contains(entry) && !s.clock.descends(other_clock) {
-            let kept: VClock = other_clock.clone_without(s.clock)
-            if !kept.is_empty() {
-                next_entries.insert(entry.clone(), move kept)
+        while i < an {
+            s.clocks[i].reset_remove(other.clock)
+            if !s.clocks[i].is_empty() {
+                out_keys.push(s.keys[i].clone())
+                out_clocks.push(std.mem.replace(mut s.clocks[i], VClock.new()))
             }
+            i += 1u64
         }
+        while j < bn {
+            let kept: VClock = oc[j].clone_without(s.clock)
+            if !kept.is_empty() {
+                out_keys.push(ok[j].clone())
+                out_clocks.push(move kept)
+            }
+            j += 1u64
+        }
+        s.keys = move out_keys
+        s.clocks = move out_clocks
     }
-    s.entries = move next_entries
 
     // Merge deferred removals from `other` before advancing `s.clock`.
-    other.deferred.for_each { ck, members =>
-        orswot_apply_rm_set<T>(mut s, members, ck.clock)
+    let odn: u64 = other.deferred.len()
+    if odn > 0u64 {
+        let di: u64 = 0u64
+        while di < odn {
+            orswot_apply_rm_set<T>(mut s, other.deferred[di].members, other.deferred[di].clock)
+            di += 1u64
+        }
     }
 
     s.clock.merge(other.clock)
-    orswot_apply_deferred<T>(mut s)
+    if !s.deferred.is_empty() {
+        orswot_apply_deferred<T>(mut s)
+    }
 }
 
-/// Forgets causal history dominated by `clock` across `clock`, `entries`, and `deferred`
+/// Forgets causal history dominated by `clock` across `clock`, entries, and `deferred`
 /// (required for reset-remove semantics when nested inside `ORMap`).
+@overflow(wrap)
 pub fn Orswot.reset_remove<T: std.Ord + std.Clone>(mut s: Orswot<T>, clock: VClock) {
     if clock.is_empty() {
         return
     }
     s.clock.reset_remove(clock)
 
-    let next_entries: std.BTreeMap<T, VClock> = std.BTreeMap.new<T, VClock>()
-    s.entries.for_each { member, vc =>
-        let trimmed: VClock = vc.clone_without(clock)
-        if !trimmed.is_empty() {
-            next_entries.insert(member.clone(), move trimmed)
+    let n: u64 = s.keys.len()
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        s.clocks[i].reset_remove(clock)
+        if !s.clocks[i].is_empty() {
+            if w != i {
+                s.keys.swap(w, i)
+                s.clocks.swap(w, i)
+            }
+            w += 1u64
         }
+        i += 1u64
     }
-    s.entries = move next_entries
+    s.keys.truncate(w)
+    s.clocks.truncate(w)
 
-    let next_deferred: std.BTreeMap<ClockKey, std.BTreeSet<T>> = std.BTreeMap.new<ClockKey, std.BTreeSet<T>>()
-    s.deferred.for_each { ck, members =>
-        let trimmed: VClock = ck.clock.clone_without(clock)
-        if !trimmed.is_empty() {
-            let nck: ClockKey = ClockKey { clock: move trimmed }
-            match next_deferred.remove(nck.clone()) {
-                .Some(existing) => {
-                    members.for_each { m =>
-                        let _ = existing.insert(m.clone())
+    let dn: u64 = s.deferred.len()
+    if dn > 0u64 {
+        let next_deferred: Vec<OrswotDeferred<T>> = Vec.with_capacity<OrswotDeferred<T>>(dn)
+        let di: u64 = 0u64
+        while di < dn {
+            let trimmed: VClock = s.deferred[di].clock.clone_without(clock)
+            if !trimmed.is_empty() {
+                let lo: u64 = 0u64
+                let hi: u64 = next_deferred.len()
+                let merged_existing: bool = false
+                while lo < hi {
+                    let mid: u64 = lo + ((hi - lo) >> 1u64)
+                    match VClock.lex_cmp(next_deferred[mid].clock, trimmed) {
+                        std.Ordering.Less => lo = mid + 1u64,
+                        std.Ordering.Greater => hi = mid,
+                        std.Ordering.Equal => {
+                            s.deferred[di].members.for_each { m =>
+                                let _ = next_deferred[mid].members.insert(m.clone())
+                            }
+                            merged_existing = true
+                            break
+                        }
                     }
-                    next_deferred.insert(move nck, move existing)
                 }
-                .None => {
-                    next_deferred.insert(move nck, members.clone())
+                if !merged_existing {
+                    vec_insert_move<OrswotDeferred<T>>(
+                        mut next_deferred,
+                        lo,
+                        OrswotDeferred { clock: move trimmed, members: s.deferred[di].members.clone() },
+                    )
                 }
             }
+            di += 1u64
         }
+        s.deferred = move next_deferred
     }
-    s.deferred = move next_deferred
 }

@@ -120,7 +120,16 @@ pub fn LWWMap.len<V>(m: LWWMap<V>) -> u64 {
 
 /// True iff no live keys exist.
 pub fn LWWMap.is_empty<V>(m: LWWMap<V>) -> bool {
-    m.len() == 0u64
+    if m.entries.is_empty() {
+        return true
+    }
+    let has_live: bool = false
+    m.entries.for_each { _k, entry =>
+        if !has_live && entry.value.is_some() {
+            has_live = true
+        }
+    }
+    !has_live
 }
 
 /// Number of tombstoned keys currently retained.
@@ -427,7 +436,20 @@ pub fn ORMap.clock_view(m: ORMap) -> view VClock {
 
 /// Number of distinct live keys currently in `m`.
 pub fn ORMap.len(m: ORMap) -> u64 {
-    m.keys().len()
+    if m.entries.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let has_prev: bool = false
+    let prev: str = ""
+    m.entries.for_each { tk, _entry =>
+        if !has_prev || prev != tk.key {
+            count += 1u64
+            prev = tk.key.clone()
+            has_prev = true
+        }
+    }
+    count
 }
 
 /// True iff `m` contains no keys.

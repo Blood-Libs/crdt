@@ -216,21 +216,60 @@ pub fn MVReg.validate_merge<T: std.Eq>(r: MVReg<T>, other: MVReg<T>) fails { MvV
     }
 }
 
+/// Inserts `entry` into a sorted `Vec<MvEntry<T>>` at its canonical `VClock.lex_cmp` position.
+@overflow(wrap)
+priv fn mv_insert_sorted<T>(mut entries: Vec<MvEntry<T>>, move entry: MvEntry<T>) {
+    let n: u64 = entries.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if VClock.lex_cmp(entries[pos].clock, entry.clock) is std.Ordering.Greater {
+            break
+        }
+        pos += 1u64
+    }
+    entries.push(move entry)
+    if pos < n {
+        let k: u64 = n
+        while k > pos {
+            entries.swap(k - 1u64, k)
+            k -= 1u64
+        }
+    }
+}
+
 /// Applies an `MvRegOp<T>` causally, dropping dominated entries and keeping canonical sorted order.
+@overflow(wrap)
 pub fn MVReg.apply<T>(mut r: MVReg<T>, move op: MvRegOp<T>) {
     let MvRegOp.Put { clock, val } = move op
     if clock.is_empty() {
         return
     }
-    let es: [MvEntry<T>] = r.entries.view_of()
-    for i in 0..es.len {
-        if es[i].clock.descends(clock) {
+    let n: u64 = r.entries.len()
+    if n == 0u64 {
+        r.entries.push(MvEntry { clock: move clock, val: move val })
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if r.entries[i].clock.descends(clock) {
             return
         }
+        i += 1u64
     }
-    r.entries.retain { e => !clock.dominates(e.clock) }
-    r.entries.push(MvEntry { clock: move clock, val: move val })
-    r.entries.sort_by { (a: MvEntry<T>, b: MvEntry<T>) -> std.Ordering => VClock.lex_cmp(a.clock, b.clock) }
+    // Compact non-dominated entries in place (preserves canonical sorted order).
+    let w: u64 = 0u64
+    i = 0u64
+    while i < n {
+        if !clock.dominates(r.entries[i].clock) {
+            if w != i {
+                r.entries.swap(w, i)
+            }
+            w += 1u64
+        }
+        i += 1u64
+    }
+    r.entries.truncate(w)
+    mv_insert_sorted<T>(mut r.entries, MvEntry { clock: move clock, val: move val })
 }
 
 /// Writes `val` using causal context `ctx`, replacing causally dominated siblings in place.
@@ -238,55 +277,114 @@ pub fn MVReg.write<T>(mut r: MVReg<T>, move val: T, ctx: AddCtx) {
     r.apply(MvRegOp.Put { clock: ctx.clock.clone(), val: move val })
 }
 
-/// Convenience write: derives an `AddCtx` from `r.read_ctx()` for `actor` and applies `val`.
+/// Convenience write: derives the next causal clock from `r` for `actor` and replaces all
+/// causally dominated siblings in place with zero redundant clones or sorting.
+@overflow(wrap)
 pub fn MVReg.put<T>(mut r: MVReg<T>, move val: T, actor: u64) {
-    let ctx: AddCtx = r.read_ctx().derive_add_ctx(actor)
-    r.write(move val, ctx)
+    let n: u64 = r.entries.len()
+    if n == 0u64 {
+        r.entries.push(MvEntry { clock: VClock.from_dot(Dot.new(actor, 1u64)), val: move val })
+        return
+    }
+    if n == 1u64 {
+        if r.entries[0u64].clock.get(actor) < std.u64.MAX {
+            let _ = r.entries[0u64].clock.inc_mut(actor)
+            r.entries[0u64].val = move val
+            return
+        }
+    }
+    let c: VClock = r.clock()
+    if c.get(actor) < std.u64.MAX {
+        let _ = c.inc_mut(actor)
+        r.entries.clear()
+        r.entries.push(MvEntry { clock: move c, val: move val })
+        return
+    }
+    r.apply(MvRegOp.Put { clock: move c, val: move val })
 }
 
 /// Helper: true iff any entry in `es` strictly dominates `target`.
+@inline
+@overflow(wrap)
 priv fn mv_any_dominates<T>(es: [MvEntry<T>], target: VClock) -> bool {
-    for i in 0..es.len {
+    let i: u64 = 0u64
+    while i < es.len {
         if es[i].clock.dominates(target) {
             return true
         }
+        i += 1u64
     }
     false
 }
 
 /// Helper: true iff any entry in `es` causally descends from `target` (`>= target`).
+@inline
+@overflow(wrap)
 priv fn mv_any_descends<T>(es: [MvEntry<T>], target: VClock) -> bool {
-    for i in 0..es.len {
+    let i: u64 = 0u64
+    while i < es.len {
         if es[i].clock.descends(target) {
             return true
         }
+        i += 1u64
     }
     false
 }
 
 /// Join-semilattice merge keeping all causally maximal entries in canonical `VClock` order.
+@overflow(wrap)
 pub fn MVReg.merge<T: std.Clone>(mut r: MVReg<T>, other: MVReg<T>) {
-    if other.entries.is_empty() {
+    let bn: u64 = other.entries.len()
+    if bn == 0u64 {
         return
     }
-    if r.entries.is_empty() {
+    let an: u64 = r.entries.len()
+    if an == 0u64 {
         r.entries = other.entries.clone()
         return
     }
-    let bs: [MvEntry<T>] = other.entries.view_of()
-    r.entries.retain { ea => !mv_any_dominates<T>(bs, ea.clock) }
-    let to_add: Vec<MvEntry<T>> = Vec.new<MvEntry<T>>()
-    let surviving_a: [MvEntry<T>] = r.entries.view_of()
-    for j in 0..bs.len {
-        if !mv_any_descends<T>(surviving_a, bs[j].clock) {
-            to_add.push(bs[j].clone())
+    // Single-entry fast path (most common non-conflicting case).
+    if an == 1u64 && bn == 1u64 {
+        match r.entries[0u64].clock.partial_cmp(other.entries[0u64].clock) {
+            ClockOrder.Equal => return,
+            ClockOrder.Greater => return,
+            ClockOrder.Less => {
+                r.entries[0u64] = other.entries[0u64].clone()
+                return
+            }
+            ClockOrder.Concurrent => {
+                let entry: MvEntry<T> = other.entries[0u64].clone()
+                if VClock.lex_cmp(r.entries[0u64].clock, entry.clock) is std.Ordering.Greater {
+                    r.entries.push(move entry)
+                    r.entries.swap(0u64, 1u64)
+                } else {
+                    r.entries.push(move entry)
+                }
+                return
+            }
         }
     }
-    if !to_add.is_empty() {
-        for item in move to_add {
-            r.entries.push(move item)
+    let bs: [MvEntry<T>] = other.entries.view_of()
+    // Compact surviving entries of `r` in place (keeps sorted order).
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < an {
+        if !mv_any_dominates<T>(bs, r.entries[i].clock) {
+            if w != i {
+                r.entries.swap(w, i)
+            }
+            w += 1u64
         }
-        r.entries.sort_by { (a: MvEntry<T>, b: MvEntry<T>) -> std.Ordering => VClock.lex_cmp(a.clock, b.clock) }
+        i += 1u64
+    }
+    r.entries.truncate(w)
+    // Insert any non-descended entries from `other` into their sorted position.
+    let j: u64 = 0u64
+    while j < bn {
+        if !mv_any_descends<T>(r.entries.view_of(), bs[j].clock) {
+            mv_insert_sorted<T>(mut r.entries, bs[j].clone())
+        }
+        j += 1u64
     }
 }
 
