@@ -1,0 +1,28 @@
+# crdt (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMap, RgaText) + binary codec
+
+- Version: v0.2.0
+- Package name: crdt
+- Install: `blood pkg add github:Blood-Libs/crdt@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/crdt
+- Docs: https://blood-libs.github.io/crdt/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.195 ms vs Rust 1.604 ms (8.21x Rust/Blood)
+- WASM32: Blood 0.409 ms vs Rust 2.376 ms
+- Native ELF: Blood 221.2 KiB vs Rust 380.2 KiB (-42%)
+- Peak RSS: Blood 1900 KiB vs Rust 1904 KiB (-0%)
+
+## Modules (7 source files, 7245 LOC, 7 pub fn)
+- `codec.blood` (749 LOC, 6 pub fn, 14 pub types)
+- `counter.blood` (328 LOC, 0 pub fn, 4 pub types)
+- `map.blood` (1017 LOC, 0 pub fn, 5 pub types)
+- `register.blood` (402 LOC, 0 pub fn, 7 pub types)
+- `rga.blood` (647 LOC, 0 pub fn, 5 pub types)
+- `set.blood` (947 LOC, 0 pub fn, 5 pub types)
+- `vclock.blood` (1441 LOC, 1 pub fn, 8 pub types)

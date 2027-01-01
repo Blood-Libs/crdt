@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>crdt | Blood-Libs Pure Blood Library</title>
+  <meta name="description" content="crdt (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMa">
+  <link rel="canonical" href="https://blood-libs.github.io/crdt/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Blood-Libs">
+  <meta property="og:title" content="crdt | Blood-Libs Pure Blood Library">
+  <meta property="og:description" content="crdt (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMa">
+  <meta property="og:url" content="https://blood-libs.github.io/crdt/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="crdt | Blood-Libs Pure Blood Library">
+  <meta name="twitter:description" content="crdt (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMa">
+  <script>(function(){try{var t=localStorage.getItem("blood-libs-theme");if(!t){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="./style.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "crdt", "description": "Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMap, RgaText) + binary codec", "version": "v0.2.0", "programmingLanguage": "Blood", "codeRepository": "https://github.com/Blood-Libs/crdt", "url": "https://blood-libs.github.io/crdt/", "license": "https://opensource.org/licenses/Apache-2.0", "keywords": ["blood", "blood-lang", "crdt", "distributed-systems", "local-first", "rga", "wasm32", "zero-unsafe"], "dateModified": "2026-12-31"}</script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div id="live-status" class="sr-only" aria-live="polite"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <a class="brand" href="../"><svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#161513"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 1 1 7.5 17.5 Z" fill="#9E1B24"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 0 1 16 26.3 Z" fill="#C9333E"/><path d="M16 11 L20 17.2 A4.2 4.2 0 0 1 16 21.8 Z" fill="#F7F6F3" fill-opacity="0.22"/></svg><span>Blood-Libs</span></a>
+        <span class="crumb-sep" aria-hidden="true">/</span><span class="crumb-current">crdt</span>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#install">Install</a><a href="#benchmarks">Benchmarks</a><a href="#documentation">Docs</a><a href="#api">API</a><a href="#changelog">Changelog</a><a href="https://github.com/Blood-Libs/crdt" rel="noopener">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to dark theme">
+          <span class="theme-label">Dark</span>
+        </button>
+        <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="site-nav" aria-label="Toggle navigation menu">
+          Menu
+        </button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    
+    <section class="masthead">
+      <div class="container">
+        <h1>crdt</h1>
+        <p class="masthead-sub">Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) distributed CRDT suite (VClock, DotContext, GCounter, PNCounter, LWWReg, MVReg, Orswot, ORMap, RgaText) + binary codec</p>
+        <div class="meta-line"><span>Version <strong class="mono">v0.2.0</strong></span><span>License <strong>Apache-2.0</strong></span><span>Purity <strong class="mono">caps: []</strong>, 0 unsafe</span><span>Target <strong class="mono">wasm32-unknown-unknown</strong></span><span>Tests <strong class="tnum">42/42 native passed</strong> (1.85s)</span><span>Upstream <strong>rust-crdt/rust-crdt (crdts 7.3.2)</strong></span></div>
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/Blood-Libs/crdt" rel="noopener">View source on GitHub</a>
+          <a class="btn-quiet" href="https://github.com/Blood-Libs/crdt/releases/tag/v0.2.0" rel="noopener">Release v0.2.0</a>
+          <a class="btn-quiet" href="../benchmarks/">All benchmarks</a>
+        </div>
+      </div>
+    </section>
+
+    <div class="container">
+      <section class="section" id="install">
+        <h2>Install</h2>
+        <p class="section-lead">Requires Blood <span class="mono">v0.0.26</span>. Core library declares <span class="mono">caps: []</span> and uses zero <span class="mono">unsafe</span> blocks.</p>
+        <div class="install-grid">
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">CLI (blood pkg add)</span>
+              <button type="button" class="copy-btn" data-copy="install-cmd" aria-label="Copy install command">Copy</button>
+            </div>
+            <pre><code id="install-cmd"><span class="tok-kw">blood</span> <span class="tok-kw">pkg</span> <span class="tok-kw">add</span> github:Blood-Libs/crdt@v0.2.0</code></pre>
+          </div>
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">package.blood</span>
+              <button type="button" class="copy-btn" data-copy="pkg-blood-snip" aria-label="Copy package.blood snippet">Copy</button>
+            </div>
+            <pre><code id="pkg-blood-snip"><span class="tok-kw">Package</span> {
+    name: <span class="tok-str">&quot;my_app&quot;</span>
+    src: <span class="tok-str">&quot;.&quot;</span>
+    deps: [<span class="tok-kw">Dep</span> { name: <span class="tok-str">&quot;crdt&quot;</span>, caps: [] }]
+    caps: []
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      
+        <section class="section" id="benchmarks">
+          <h2>Benchmarks vs Rust 1.101</h2>
+          <p class="section-lead">Measured on AMD Ryzen 9 9950X3D (Ubuntu 24.04, Blood v0.0.26, rustc 1.101.0) with deterministic fixtures and exact FNV-1a parity checksums. Full suite in <a href="../benchmarks/">Blood-Libs Benchmarks</a>.</p>
+          <div class="bench-grid">
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native x86_64 latency</span>
+                <span class="bench-verdict is-blood">Blood 8.21x faster</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:12.2%"></div></div><span class="bar-val">0.195 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">1.604 ms</span></div>
+              <p class="bench-note">260 iters per sample, 15 ABBA rounds, lower is faster.</p>
+            </div>
+            
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">WASM32 freestanding (Node v22 V8)</span>
+                <span class="bench-verdict is-blood">Blood 5.81x faster</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:17.2%"></div></div><span class="bar-val">0.409 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">2.376 ms</span></div>
+              <p class="bench-note">60 iters per sample, 0 host imports, lower is faster.</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native ELF binary size</span>
+                <span class="bench-verdict is-blood">-42% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:58.2%"></div></div><span class="bar-val">221.2 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">380.2 KiB</span></div>
+              <p class="bench-note">WASM Oz gzip: <strong>19.9 KiB</strong> vs Rust 25.9 KiB (-23%)</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native peak RSS</span>
+                <span class="bench-verdict is-blood">-0% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:99.8%"></div></div><span class="bar-val">1900 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">1904 KiB</span></div>
+              <p class="bench-note">Measured with default overflow traps enabled in Blood.</p>
+            </div>
+          </div>
+          
+          <div class="verify-box">
+            <div><span class="verify-label">Fixture size</span><span class="verify-val">8880 bytes</span></div>
+            <div><span class="verify-label">FNV-1a parity checksum</span><span class="verify-val">11224948205946124733</span></div>
+            <div><span class="verify-label">5x liveness scaling</span><span class="verify-val">Blood 4.82x / Rust 5.01x</span></div>
+            <div style="grid-column: 1 / -1;"><span class="verify-label">Fixture SHA-256</span><span class="verify-val">d642ad2cc9c18f39656541da1446b27d190983d00cad04a998d31958c2c5a53a</span></div>
+          </div>
+          <div class="caveat-box"><strong>Methodology note</strong><p>Sorted-vector <code>VClock</code>s, 128-bit integer counters (no heap <code>BigInt</code>), and arena <code>BTreeMap</code> <code>Orswot</code>s make Blood <strong>8.21× faster natively</strong> (<code>0.195 ms</code> vs <code>1.604 ms</code>) and <strong>5.81× faster in WASM32</strong>, with -42% ELF and 0% RSS. Also includes <code>ORMap</code>, <code>LWWMap</code>, collaborative <code>RgaText</code>, and a deterministic binary codec.</p></div>
+        </section>
+
+      <section class="section" id="documentation">
+        <h2>Documentation</h2>
+        <div class="prose"><p>Pure Blood (<code>v0.0.26</code>) suite of state-based (CvRDT), op-based (CmRDT), and delta-state Conflict-free Replicated Data Types with deterministic binary serialization — zero dependencies, <code>caps: []</code>, <code>0 unsafe</code>, and ready for native, BIR VM, and <code>wasm32-unknown-unknown</code> edge/local-first workloads.</p>
+<h2 id="doc-quick-start">Quick Start<a class="heading-anchor" href="#doc-quick-start" aria-label="Link to section">#</a></h2>
+<h3 id="doc-causal-clocks-counters-vclock-gcounter-pncounter">Causal Clocks &amp; Counters (<code>VClock</code>, <code>GCounter</code>, <code>PNCounter</code>)<a class="heading-anchor" href="#doc-causal-clocks-counters-vclock-gcounter-pncounter" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-1" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-1"><span class="tok-com">// Vector clocks with O(log n) lookup and single-pass O(n + m) merge / partial_cmp</span>
+<span class="tok-kw">let</span> a = crdt.VClock.new()
+<span class="tok-kw">let</span> b = crdt.VClock.new()
+<span class="tok-kw">let</span> _ = a.inc_mut(<span class="tok-num">1u64</span>)
+<span class="tok-kw">let</span> _ = b.inc_mut(<span class="tok-num">2u64</span>)
+<span class="tok-kw">assert</span> a.is_concurrent(b)
+a.merge(b)
+<span class="tok-kw">assert</span> a.dominates(b)
+
+<span class="tok-com">// Positive-Negative counter with delta sync and 128-bit exact intermediate precision</span>
+<span class="tok-kw">let</span> c1 = crdt.PNCounter.new()
+<span class="tok-kw">let</span> c2 = crdt.PNCounter.new()
+<span class="tok-kw">let</span> _ = c1.inc(<span class="tok-num">1u64</span>, <span class="tok-num">10u64</span>)
+<span class="tok-kw">let</span> _ = c2.dec(<span class="tok-num">2u64</span>, <span class="tok-num">3u64</span>)
+c1.merge(c2.delta_from(c1))
+<span class="tok-kw">assert</span> c1.read() == <span class="tok-num">7i64</span></code></pre></div>
+<h3 id="doc-registers-add-wins-sets-recursive-causal-maps-mvreg-orswot-ormap">Registers, Add-Wins Sets &amp; Recursive Causal Maps (<code>MVReg</code>, <code>Orswot</code>, <code>ORMap</code>)<a class="heading-anchor" href="#doc-registers-add-wins-sets-recursive-causal-maps-mvreg-orswot-ormap" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-2" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-2"><span class="tok-com">// Multi-Value Register preserving concurrent siblings in canonical deterministic order</span>
+<span class="tok-kw">let</span> r1 = crdt.MVReg.new&lt;<span class="tok-type">str</span>&gt;()
+<span class="tok-kw">let</span> r2 = crdt.MVReg.new&lt;<span class="tok-type">str</span>&gt;()
+r1.put(<span class="tok-str">&quot;bob&quot;</span>, <span class="tok-num">20u64</span>)
+r2.put(<span class="tok-str">&quot;alice&quot;</span>, <span class="tok-num">10u64</span>)
+r1.merge(r2)
+<span class="tok-kw">assert</span> r1.read() == [<span class="tok-str">&quot;alice&quot;</span>, <span class="tok-str">&quot;bob&quot;</span>]
+
+<span class="tok-com">// Observed-Remove Set Without Tombstones (add-wins + deferred out-of-order removals)</span>
+<span class="tok-kw">let</span> s1 = crdt.Orswot.new&lt;<span class="tok-type">str</span>&gt;()
+<span class="tok-kw">let</span> s2 = crdt.Orswot.new&lt;<span class="tok-type">str</span>&gt;()
+s1.insert(<span class="tok-str">&quot;milk&quot;</span>, <span class="tok-num">1u64</span>)
+s2.merge(s1)
+s1.remove(<span class="tok-str">&quot;milk&quot;</span>)
+s2.insert(<span class="tok-str">&quot;milk&quot;</span>, <span class="tok-num">2u64</span>) <span class="tok-com">// concurrent add wins!</span>
+s1.merge(s2)
+<span class="tok-kw">assert</span> s1.contains(<span class="tok-str">&quot;milk&quot;</span>)
+
+<span class="tok-com">// Recursive ORMap with reset-remove semantics</span>
+<span class="tok-kw">let</span> m1 = crdt.ORMap.new()
+<span class="tok-kw">let</span> ctx = m1.get_ctx(<span class="tok-str">&quot;profile&quot;</span>).derive_add_ctx(<span class="tok-num">1u64</span>)
+m1.update_map(<span class="tok-str">&quot;profile&quot;</span>, ctx, { (<span class="tok-kw">mut</span> sub: crdt.ORMap, sctx: crdt.AddCtx) -&gt; () =&gt;
+    sub.set_reg(<span class="tok-str">&quot;name&quot;</span>, <span class="tok-str">&quot;Ada&quot;</span>, sctx)
+})</code></pre></div>
+<h3 id="doc-collaborative-text-rgatext-deterministic-binary-codec">Collaborative Text (<code>RgaText</code>) &amp; Deterministic Binary Codec<a class="heading-anchor" href="#doc-collaborative-text-rgatext-deterministic-binary-codec" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-3" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-3"><span class="tok-kw">let</span> doc1 = crdt.RgaText.new()
+<span class="tok-kw">let</span> doc2 = crdt.RgaText.new()
+<span class="tok-kw">let</span> _ = doc1.insert_str(<span class="tok-num">0u64</span>, <span class="tok-str">&quot;hello&quot;</span>, <span class="tok-num">1u64</span>)
+<span class="tok-kw">let</span> _ = doc2.insert_str(<span class="tok-num">0u64</span>, <span class="tok-str">&quot;world&quot;</span>, <span class="tok-num">2u64</span>)
+doc1.merge(doc2)
+<span class="tok-kw">assert</span> doc1.to_str() == <span class="tok-str">&quot;worldhello&quot;</span> <span class="tok-com">// non-interleaving concurrent runs</span>
+
+<span class="tok-com">// Canonical binary wire encoding with anti-DoS validation</span>
+<span class="tok-kw">let</span> bytes = doc1.encode()
+<span class="tok-kw">let</span> decoded = crdt.RgaText.decode(bytes.view_of())?
+<span class="tok-kw">assert</span> decoded == doc1</code></pre></div>
+<h2 id="doc-crdt-suite-verified-properties">CRDT Suite &amp; Verified Properties<a class="heading-anchor" href="#doc-crdt-suite-verified-properties" aria-label="Link to section">#</a></h2>
+<p>Every CRDT in <code>crdt</code> <code>v0.1.0</code> is property-tested with <code>std.Tape</code> (100+ seeds verified) for the three join-semilattice axioms (<strong>Commutativity</strong> <code>a ⊔ b = b ⊔ a</code>, <strong>Associativity</strong> <code>(a ⊔ b) ⊔ c = a ⊔ (b ⊔ c)</code>, <strong>Idempotency</strong> <code>a ⊔ a = a</code>), multi-replica partition convergence, and canonical binary roundtrips where applicable.</p>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Types</th><th>Core Complexity</th><th>Semilattice Laws</th><th>Multi-Replica Convergence</th><th>Binary Codec</th><th><code>rust-crdt</code> <code>v7.3.2</code> Parity</th></tr></thead><tbody><tr><td><code>vclock.blood</code></td><td><code>Dot</code>, <code>VClock</code>, <code>DotRange</code>, <code>ReadCtx</code>/<code>AddCtx</code>/<code>RmCtx</code>, <code>DotContext</code></td><td>Sorted <code>Vec&lt;Dot&gt;</code>: <code>O(log n)</code> get, <code>O(n + m)</code> merge/cmp/glb/reset_remove; auto-compacting <code>DotContext</code></td><td>Proved (Tape)</td><td>Proved</td><td>Yes (<code>VClock</code>, <code>DotContext</code>)</td><td>Full parity + <code>DotContext</code></td></tr><tr><td><code>counter.blood</code></td><td><code>GCounter</code>, <code>PNCounter</code>, <code>PnOp</code></td><td><code>O(n + m)</code> merge, minimal <code>delta(since)</code>, 128-bit exact <code>pos - neg</code></td><td>Proved (Tape)</td><td>Proved (4-node gossip + delta)</td><td>Yes</td><td>Full parity + <code>delta</code> (<code>u64</code>/<code>i64</code> instead of <code>BigInt</code>)</td></tr><tr><td><code>register.blood</code></td><td><code>LWWReg&lt;T&gt;</code>, <code>LwwStamp</code>, <code>MVReg&lt;T&gt;</code>, <code>MvRegOp&lt;T&gt;</code></td><td>Canonical sorted <code>MVReg</code> entries (<code>O(n)</code> eq, deterministic <code>read()</code>); <code>(ts, actor)</code> tie-break</td><td>Proved (Tape)</td><td>Proved</td><td>Yes (<code>LWWReg&lt;str&gt;</code>, <code>MVReg&lt;str&gt;</code>)</td><td>Full parity + canonical <code>MVReg</code> order</td></tr><tr><td><code>set.blood</code></td><td><code>GSet&lt;T&gt;</code>, <code>TwoPSet&lt;T&gt;</code>, <code>Orswot&lt;T&gt;</code>, <code>OrswotOp&lt;T&gt;</code></td><td><code>std.BTreeSet</code>/<code>std.BTreeMap</code> (HashDoS-free); <code>O((N+M) log(N+M))</code> <code>Orswot</code> merge &amp; <code>validate_merge</code></td><td>Proved (Tape)</td><td>Proved (4-node gossip + op-shuffling)</td><td>Yes (<code>Orswot&lt;str&gt;</code>)</td><td>Full parity + <code>TwoPSet</code> + <code>O(N log N)</code> validation</td></tr><tr><td><code>map.blood</code></td><td><code>LWWMap&lt;V&gt;</code>, <code>ORMap</code>, <code>CrdtVal</code></td><td>Riak-style typed <code>(key, kind)</code> product lattice, recursive nested <code>ORMap</code>, exact reset-remove &amp; deferred removals</td><td>Proved (Tape)</td><td>Proved (4-node gossip, mixed types)</td><td>Yes (<code>ORMap</code>)</td><td>Recursive reset-remove parity + <code>LWWMap</code> + typed field isolation</td></tr><tr><td><code>rga.blood</code></td><td><code>RgaText</code>, <code>OpId</code>, <code>RgaNode</code>, <code>RgaOp</code></td><td>Flat <code>Vec&lt;RgaNode&gt;</code> arena, <code>O((N+M) log(N+M))</code> non-recursive iterative DFS merge, out-of-order inserts/deletes</td><td>Proved (Tape)</td><td>Proved (4-node gossip + reversed/dup ops)</td><td>Yes</td><td>Replaces LSEQ <code>List</code> with tombstone RGA (true CvRDT + CmRDT, non-interleaving)</td></tr><tr><td><code>codec.blood</code></td><td><code>CodecError</code>, <code>encode</code>/<code>decode</code></td><td>Canonical LEB128 varints, strict UTF-8 &amp; scalar checks, anti-DoS count/length/depth bounds</td><td>Bijective &amp; deterministic</td><td>Byte-identical across merge orders</td><td>All 9 wire types</td><td>Extension beyond <code>rust-crdt</code> (<code>serde</code>-free pure Blood)</td></tr></tbody></table></div>
+<h2 id="doc-architecture-guarantees">Architecture &amp; Guarantees<a class="heading-anchor" href="#doc-architecture-guarantees" aria-label="Link to section">#</a></h2>
+<ul><li><strong>Zero dependencies &amp; pure (<code>caps: []</code>, <code>0 unsafe</code>):</strong> No OS syscalls, no system wall clock, no FFI, no hash-seed randomness required — deterministic on native, BIR VM, and <code>wasm32-unknown-unknown</code>.</li><li><strong>HashDoS-free by design:</strong> Ordered sets and maps use <code>std.BTreeSet</code> / <code>std.BTreeMap</code> (arena B-tree) and sorted <code>Vec&lt;Dot&gt;</code> instead of unseeded hash tables, giving worst-case <code>O(log N)</code> bounds and deterministic serialization order.</li><li><strong>Anti-DoS binary decoding:</strong> Every decoder enforces <code>CODEC_MAX_COLLECTION_LEN</code> (1,048,576), <code>CODEC_MAX_STR_BYTES</code> (16 MiB), <code>CODEC_MAX_DEPTH</code> (32), canonical non-overlong LEB128 varints, remaining-byte checks prior to <code>Vec.with_capacity</code>, strict UTF-8/Unicode-scalar checks, and zero trailing bytes. Fuzzed with arbitrary and tagged random byte streams via <code>std.Tape</code>.</li></ul>
+<h2 id="doc-known-limitations-v010">Known Limitations (<code>v0.1.0</code>)<a class="heading-anchor" href="#doc-known-limitations-v010" aria-label="Link to section">#</a></h2>
+<ol><li><strong>Counter width:</strong> <code>GCounter.read()</code> and <code>PNCounter.read()</code> return saturating <code>u64</code> / <code>i64</code> (with <code>checked_read()</code> failing <code>std.Overflow</code> and 128-bit intermediate precision for <code>pos - neg</code>), rather than arbitrary-precision <code>BigUint</code>/<code>BigInt</code>.</li><li><strong>RGA tombstone compaction:</strong> <code>RgaText</code> retains deleted nodes as tombstones (standard RGA trade-off to guarantee out-of-order convergence); cross-replica tombstone garbage collection (causal stability barrier) is deferred to a future version.</li><li><strong>Closed <code>ORMap</code> value enum:</strong> Because Blood has no <code>dyn Trait</code> or associated types, <code>ORMap</code> stores the closed recursive enum <code>CrdtVal</code> (<code>MVReg&lt;str&gt;</code>, <code>PNCounter</code>, <code>GCounter</code>, <code>Orswot&lt;str&gt;</code>, nested <code>ORMap</code>) rather than open trait-bounded CRDT values.</li><li><strong>Caller-supplied timestamps for LWW:</strong> <code>LWWReg</code> and <code>LWWMap</code> intentionally require caller-supplied <code>(timestamp, actor)</code> stamps (e.g., HLC or Lamport clock) to stay <code>caps: []</code> and deterministic.</li><li><strong>Upstream <code>rust-crdt</code> types deferred:</strong> <code>MaxReg</code>, <code>MinReg</code>, <code>MerkleReg</code> (requires SHA-3/Keccak), <code>GList</code>, and rational-identifier LSEQ <code>List</code> are not included in <code>v0.1.0</code> (<code>RgaText</code> serves as the sequence/text CRDT).</li><li><strong>Codec type specialization:</strong> Generic containers (<code>LWWReg</code>, <code>MVReg</code>, <code>Orswot</code>) expose wire codecs specialized for <code>str</code> payloads (<code>encode_*_str</code>/<code>decode_*_str</code>) alongside <code>VClock</code>, <code>DotContext</code>, <code>GCounter</code>, <code>PNCounter</code>, <code>RgaText</code>, and recursive <code>ORMap</code>.</li></ol>
+<h2 id="doc-benchmarks-blood-v0026-pkg-v020-vs-rust-1101">Benchmarks (Blood <code>v0.0.26</code> / pkg <code>v0.2.0</code> vs Rust <code>1.101</code>)<a class="heading-anchor" href="#doc-benchmarks-blood-v0026-pkg-v020-vs-rust-1101" aria-label="Link to section">#</a></h2>
+<p>Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/<code>wasm-ld</code> 18.1.3, <code>rustc 1.101.0</code>, Node.js v22.24.0 V8, <code>wasm-opt</code> 108, <code>gzip -9 -n</code>) against <code>rust-crdt/rust-crdt</code> (<code>crdts</code> 7.3.2) using identical fixtures, identical FNV-1a 64-bit output checksums (<code>11224948205946124733</code>), ABBA interleaving, and <code>5×</code> liveness gates. Full harness and all 100 libraries: <a href="../benchmarks/"><code>Blood-Libs/benchmarks</code></a>.</p>
+<p><strong>Workload:</strong> Simulate 2,220 distributed CRDT operations across 4 replicas under partitions and gossip merges (<code>VClock</code>, <code>PNCounter</code>, <code>MVReg&lt;u64&gt;</code>, <code>Orswot&lt;u64&gt;</code>), verifying exact multi-replica convergence.</p>
+<div class="table-wrap"><table><thead><tr><th>Metric</th><th class="num">Blood <code>v0.0.26</code> (<code>0 unsafe</code>)</th><th class="num">Rust <code>1.101</code> (<code>lto=fat</code>)</th><th>Comparison</th></tr></thead><tbody><tr><td><strong>Native x86_64 speed</strong> (median, 15 ABBA)</td><td class="num">0.195 ms/call</td><td class="num">1.604 ms/call</td><td><strong>Blood 8.21× faster</strong></td></tr><tr><td><strong>Native Peak RSS</strong> (<code>/usr/bin/time -v</code>)</td><td class="num">1900 KiB</td><td class="num">1904 KiB</td><td>0%</td></tr><tr><td><strong>Native ELF binary</strong> (stripped release)</td><td class="num">221.2 KiB</td><td class="num">380.2 KiB</td><td>-42%</td></tr><tr><td><strong>Release build time</strong> (cold)</td><td class="num">1.9s</td><td class="num">9.5s</td><td>5.0× faster Blood build</td></tr><tr><td><strong>WASM32 speed</strong> (Node V8, 0 host imports)</td><td class="num">0.409 ms/call</td><td class="num">2.376 ms/call</td><td><strong>Blood 5.81× faster</strong></td></tr><tr><td><strong>WASM32 <code>speed</code> size</strong> (raw / <code>gzip -9 -n</code>)</td><td class="num">80.6 KiB / <strong>28.2 KiB</strong></td><td class="num">94.9 KiB / 32.0 KiB</td><td>-12% gzip</td></tr><tr><td><strong>WASM32 <code>size + wasm-opt -Oz</code></strong> (raw / gz)</td><td class="num">48.9 KiB / <strong>19.9 KiB</strong></td><td class="num">58.3 KiB / 25.9 KiB</td><td>-23% gzip</td></tr><tr><td><strong>Native LLVM test suite</strong> (<code>--engine native</code>)</td><td class="num"><code>ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0</code> (1.85s)</td><td class="num">—</td><td>0 failed, 0 refused</td></tr></tbody></table></div>
+<blockquote><p><strong>Honest note:</strong> Sorted-vector <code>VClock</code>s, 128-bit integer counters (no heap <code>BigInt</code>), and arena <code>BTreeMap</code> <code>Orswot</code>s make Blood <strong>8.21× faster natively</strong> (<code>0.195 ms</code> vs <code>1.604 ms</code>) and <strong>5.81× faster in WASM32</strong>, with -42% ELF and 0% RSS. Also includes <code>ORMap</code>, <code>LWWMap</code>, collaborative <code>RgaText</code>, and a deterministic binary codec.</p></blockquote>
+<h2 id="doc-license-credits">License &amp; Credits<a class="heading-anchor" href="#doc-license-credits" aria-label="Link to section">#</a></h2>
+<p>Licensed under the <a href="https://github.com/Blood-Libs/crdt/blob/main/LICENSE" rel="noopener">Apache License, Version 2.0</a>. See <a href="https://github.com/Blood-Libs/crdt/blob/main/NOTICE.md" rel="noopener">NOTICE.md</a> for upstream <code>rust-crdt</code>, <code>riak_dt</code>, Delta-CRDT, and RGA attributions.</p></div>
+      </section>
+
+      
+    <section class="section" id="api">
+      <h2>API &amp; Modules</h2>
+      <p class="section-lead">11 Blood files, 7,245 LOC, 7 public functions, and 48 public types/constants extracted directly from <span class="mono">main</span>.</p>
+      
+      <div class="toolbar">
+        <div class="field field-search">
+          <label for="mod-search">Filter modules and symbols</label>
+          <input id="mod-search" class="input" type="search" placeholder="Search file path, pub fn, struct, enum..." autocomplete="off">
+        </div>
+      </div>
+      <div class="results-bar">
+        <span id="mod-count">Showing 10 of 10 files</span>
+      </div>
+      <div class="module-list" id="mod-list">
+        <details class="module-row" data-search="codec.blood pub fn encode_lwwreg_str(reg: lwwreg&lt;str&gt;) -&gt; vec&lt;u8&gt; pub fn decode_lwwreg_str(bytes: [u8]) -&gt; lwwreg&lt;str&gt; fails pub fn encode_mvreg_str(reg: mvreg&lt;str&gt;) -&gt; vec&lt;u8&gt; pub fn decode_mvreg_str(bytes: [u8]) -&gt; mvreg&lt;str&gt; fails pub fn encode_orswot_str(s: orswot&lt;str&gt;) -&gt; vec&lt;u8&gt; pub fn decode_orswot_str(bytes: [u8]) -&gt; orswot&lt;str&gt; fails pub const codec_version pub const tag_vclock pub const tag_gcounter pub const tag_pncounter pub const tag_lwwreg_str pub const tag_mvreg_str pub const tag_orswot_str pub const tag_rga_text pub const tag_dot_context pub const tag_ormap pub const codec_max_collection_len pub const codec_max_str_bytes pub const codec_max_depth pub enum codecerror"><summary><span class="mod-file">codec.blood</span><span class="mod-meta mod-hide-sm">749 LOC</span><span class="mod-meta mod-hide-sm">14 types</span><span class="mod-meta">6 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> CODEC_VERSION</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_VCLOCK</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_GCOUNTER</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_PNCOUNTER</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_LWWREG_STR</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_MVREG_STR</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_ORSWOT_STR</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_RGA_TEXT</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_DOT_CONTEXT</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> TAG_ORMAP</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> CODEC_MAX_COLLECTION_LEN</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> CODEC_MAX_STR_BYTES</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> CODEC_MAX_DEPTH</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> CodecError</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> encode_lwwreg_str(reg: LWWReg&lt;<span class="tok-type">str</span>&gt;) -&gt; <span class="tok-type">Vec</span>&lt;<span class="tok-type">u8</span>&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_lwwreg_str(bytes: [<span class="tok-type">u8</span>]) -&gt; LWWReg&lt;<span class="tok-type">str</span>&gt; <span class="tok-kw">fails</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> encode_mvreg_str(reg: MVReg&lt;<span class="tok-type">str</span>&gt;) -&gt; <span class="tok-type">Vec</span>&lt;<span class="tok-type">u8</span>&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_mvreg_str(bytes: [<span class="tok-type">u8</span>]) -&gt; MVReg&lt;<span class="tok-type">str</span>&gt; <span class="tok-kw">fails</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> encode_orswot_str(s: Orswot&lt;<span class="tok-type">str</span>&gt;) -&gt; <span class="tok-type">Vec</span>&lt;<span class="tok-type">u8</span>&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_orswot_str(bytes: [<span class="tok-type">u8</span>]) -&gt; Orswot&lt;<span class="tok-type">str</span>&gt; <span class="tok-kw">fails</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/codec.blood" rel="noopener">View codec.blood on GitHub</a></p></div></details><details class="module-row" data-search="counter.blood  pub struct gcounter pub enum pndir pub struct pnop pub struct pncounter"><summary><span class="mod-file">counter.blood</span><span class="mod-meta mod-hide-sm">328 LOC</span><span class="mod-meta mod-hide-sm">4 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> GCounter</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> PnDir</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> PnOp</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> PNCounter</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/counter.blood" rel="noopener">View counter.blood on GitHub</a></p></div></details><details class="module-row" data-search="map.blood  pub struct lwwmapentry&lt;v&gt; pub struct lwwmap&lt;v&gt; pub enum crdtval pub enum ormapvalidation pub struct ormap"><summary><span class="mod-file">map.blood</span><span class="mod-meta mod-hide-sm">1017 LOC</span><span class="mod-meta mod-hide-sm">5 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> LwwMapEntry&lt;V&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> LWWMap&lt;V&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> CrdtVal</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> ORMapValidation</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ORMap</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/map.blood" rel="noopener">View map.blood on GitHub</a></p></div></details><details class="module-row" data-search="register.blood  pub struct lwwstamp pub enum lwwvalidation pub struct lwwreg&lt;t&gt; pub struct mventry&lt;t&gt; pub enum mvregop&lt;t&gt; pub enum mvvalidation pub struct mvreg&lt;t&gt;"><summary><span class="mod-file">register.blood</span><span class="mod-meta mod-hide-sm">402 LOC</span><span class="mod-meta mod-hide-sm">7 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> LwwStamp</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> LwwValidation</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> LWWReg&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> MvEntry&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> MvRegOp&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> MvValidation</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> MVReg&lt;T&gt;</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/register.blood" rel="noopener">View register.blood on GitHub</a></p></div></details><details class="module-row" data-search="rga.blood  pub struct opid pub const root_op_id pub struct rganode pub enum rgaop pub struct rgatext"><summary><span class="mod-file">rga.blood</span><span class="mod-meta mod-hide-sm">647 LOC</span><span class="mod-meta mod-hide-sm">5 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> OpId</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> ROOT_OP_ID</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RgaNode</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> RgaOp</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RgaText</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/rga.blood" rel="noopener">View rga.blood on GitHub</a></p></div></details><details class="module-row" data-search="set.blood  pub struct gset&lt;t&gt; pub struct twopset&lt;t&gt; pub enum orswotop&lt;t&gt; pub enum orswotvalidation pub struct orswot&lt;t&gt;"><summary><span class="mod-file">set.blood</span><span class="mod-meta mod-hide-sm">947 LOC</span><span class="mod-meta mod-hide-sm">5 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> GSet&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> TwoPSet&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> OrswotOp&lt;T&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> OrswotValidation</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Orswot&lt;T&gt;</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/set.blood" rel="noopener">View set.blood on GitHub</a></p></div></details><details class="module-row" data-search="vclock.blood pub fn actor_id(name: str) -&gt; u64 pub enum clockorder pub struct dot pub struct dotrange pub struct vclock pub struct readctx&lt;v&gt; pub struct addctx pub struct rmctx pub struct dotcontext"><summary><span class="mod-file">vclock.blood</span><span class="mod-meta mod-hide-sm">1441 LOC</span><span class="mod-meta mod-hide-sm">8 types</span><span class="mod-meta">1 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> ClockOrder</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Dot</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> DotRange</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> VClock</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ReadCtx&lt;V&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> AddCtx</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RmCtx</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> DotContext</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> actor_id(name: <span class="tok-type">str</span>) -&gt; <span class="tok-type">u64</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/crdt/blob/main/vclock.blood" rel="noopener">View vclock.blood on GitHub</a></p></div></details><details class="module-row" data-search="crdt_tests.blood test suite"><summary><span class="mod-file">crdt_tests.blood</span><span class="mod-meta mod-hide-sm">779 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/crdt/blob/main/crdt_tests.blood" rel="noopener">View crdt_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="rga_codec_tests.blood test suite"><summary><span class="mod-file">rga_codec_tests.blood</span><span class="mod-meta mod-hide-sm">474 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/crdt/blob/main/rga_codec_tests.blood" rel="noopener">View rga_codec_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="vclock_tests.blood test suite"><summary><span class="mod-file">vclock_tests.blood</span><span class="mod-meta mod-hide-sm">461 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/crdt/blob/main/vclock_tests.blood" rel="noopener">View vclock_tests.blood on GitHub</a></p></div></details>
+      </div>
+    </section>
+
+      
+        <section class="section" id="changelog">
+          <h2>Changelog</h2>
+          <div class="prose"><p>All notable changes to <code>crdt</code> are documented in this file.</p>
+<h2 id="chg-020---2026-12-30">[0.2.0] - 2026-12-30<a class="heading-anchor" href="#chg-020---2026-12-30" aria-label="Link to section">#</a></h2>
+<h3 id="chg-performance">Performance<a class="heading-anchor" href="#chg-performance" aria-label="Link to section">#</a></h3>
+<ul><li><strong><code>VClock</code> small-buffer inline storage (<code>[Dot; 4]</code>):</strong> Stores up to 4 active actors inline with automatic canonical spill/unspill to <code>Vec&lt;Dot&gt;</code>, eliminating heap allocations on small-cluster clocks and per-element <code>Orswot</code> clocks.</li><li><strong>In-place <code>VClock</code> operations:</strong> Added zero-allocation in-place fast paths for <code>VClock.merge</code>, <code>VClock.reset_remove</code>, <code>VClock.glb</code>, single-lookup <code>VClock.inc_mut</code> / <code>GCounter.inc</code>, dedicated early-exit <code>VClock.descends</code> / <code>VClock.dominates</code>, and single-pass <code>VClock.clone_without</code> / <code>VClock.intersection</code> with <code>@overflow(wrap)</code> on verified index loops.</li><li><strong><code>Orswot&lt;T&gt;</code> flat sorted parallel storage &amp; single-pass <code>O(N + M)</code> merge:</strong> Replaced nested <code>BTreeMap&lt;T, VClock&gt;</code> with cache-friendly sorted parallel <code>keys: Vec&lt;T&gt;</code> + <code>clocks: Vec&lt;VClock&gt;</code> and compact <code>deferred</code> vector, fused per-element clock merge (<code>intersection(c1, c2) ⊔ (c2 \ s_clk) ⊔ (c1 \ o_clk)</code>) in place with zero temporary <code>VClock</code> allocations, and streamlined <code>Orswot.insert</code> / <code>Orswot.remove</code> / <code>Orswot.read</code> (<code>keys.clone()</code>).</li><li><strong><code>MVReg&lt;T&gt;</code> fast paths:</strong> Eliminated redundant <code>ReadCtx</code>/<code>AddCtx</code> clock clones and <code>sort_by</code> calls in <code>MVReg.put</code>, <code>MVReg.apply</code>, and <code>MVReg.merge</code> via direct in-place compaction, single-entry fast paths, and sorted insertion.</li><li><strong>Additional zero-alloc &amp; pre-allocation wins:</strong> Eliminated unnecessary allocations in <code>PNCounter.delta_from</code>, <code>PNCounter.encode</code>, <code>ORMap.len</code>, <code>LWWMap.is_empty</code>, <code>TwoPSet.is_empty</code>, <code>RgaText.insert_str</code>, and <code>Orswot&lt;str&gt;</code> binary decoding.</li><li><strong>Verified VM BIR benchmark (<code>fixture.bin</code>, 2,220 ops, 4 replicas):</strong> Reduced VM steps from <strong>23,770,872</strong> (<code>663 ms</code>) to <strong>3,873,578</strong> (<code>171 ms</code>, <strong>6.14× fewer VM steps</strong>) with bit-exact FNV-1a parity (<code>11224948205946124733</code>).</li></ul>
+<h3 id="chg-added">Added<a class="heading-anchor" href="#chg-added" aria-label="Link to section">#</a></h3>
+<ul><li>Unit tests covering <code>VClock</code> inline-to-spilled and spilled-to-inline canonical transitions across <code>inc_mut</code>, <code>merge</code>, <code>reset_remove</code>, <code>glb</code>, <code>clone_without</code>, <code>intersection</code>, <code>Eq</code>/<code>Hash</code>, and binary codec roundtrips.</li></ul>
+<h3 id="chg-compatibility">Compatibility<a class="heading-anchor" href="#chg-compatibility" aria-label="Link to section">#</a></h3>
+<ul><li>100% backwards-compatible public API (<code>v0.1.0</code> -&gt; <code>v0.2.0</code>), <code>caps: []</code>, <code>0 unsafe</code>, <code>0</code> external dependencies.</li></ul>
+<h2 id="chg-010---2026-12-30">[0.1.0] - 2026-12-30<a class="heading-anchor" href="#chg-010---2026-12-30" aria-label="Link to section">#</a></h2>
+<ul><li>Initial release of pure Blood CRDT suite (<code>VClock</code>, <code>DotContext</code>, <code>GCounter</code>, <code>PNCounter</code>, <code>LWWReg</code>, <code>MVReg</code>, <code>GSet</code>, <code>TwoPSet</code>, <code>Orswot</code>, <code>LWWMap</code>, <code>ORMap</code>, <code>RgaText</code>, and deterministic binary codec).</li></ul></div>
+        </section>
+
+      <section class="section" id="related">
+        <h2>Related Packages</h2>
+        <p class="section-lead">Category: Parsers &amp; Compilers. Topics: blood, blood-lang, crdt, distributed-systems, local-first, rga, wasm32, zero-unsafe.</p>
+        <div class="related-grid"><a class="pkg-card" href="../raft/"><div class="pkg-card-top"><span class="pkg-name">raft</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">Sans-I/O Raft distributed consensus state machine (PreVote, Joint Consensus, ReadIndex, Snapshots, deterministic cluster simulator)</p></a><a class="pkg-card" href="../minijinja/"><div class="pkg-card-top"><span class="pkg-name">minijinja</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Jinja2 template engine ported from mitsuhiko/minijinja</p></a><a class="pkg-card" href="../cel/"><div class="pkg-card-top"><span class="pkg-name">cel</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Google Common Expression Language (CEL) parser and evaluator</p></a><a class="pkg-card" href="../sqlparser/"><div class="pkg-card-top"><span class="pkg-name">sqlparser</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Multi-dialect SQL lexer, parser, AST, formatter, and analyzer</p></a><a class="pkg-card" href="../rrule/"><div class="pkg-card-top"><span class="pkg-name">rrule</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database</p></a><a class="pkg-card" href="../oxc-parser/"><div class="pkg-card-top"><span class="pkg-name">oxc-parser</span><span class="pkg-ver">v0.2.1</span></div><p class="pkg-desc">JS (ES2024), TypeScript, and JSX/TSX lexer, arena AST parser, ESTree JSON &amp; printer</p></a></div>
+        <nav class="pager" aria-label="Adjacent packages"><a href="../kdl/"><span class="pager-dir">Previous package</span><span class="pager-name">kdl</span></a><a class="next" href="../promql/"><span class="pager-dir">Next package</span><span class="pager-name">promql</span></a></nav>
+      </section>
+    </div>
+    
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Blood-Libs</strong>: pure Blood (<span class="mono">caps: []</span>, 0 unsafe, freestanding <span class="mono">wasm32-unknown-unknown</span>) libraries.
+        <br>Updated 2027-01-01. Package license: Apache-2.0.
+      </div>
+      <div class="footer-links">
+        <a href="../">Catalog</a>
+        <a href="../benchmarks/" >Benchmarks</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://github.com/Blood-Libs" rel="noopener">GitHub Org</a>
+      </div>
+    </div>
+  </footer>
+  <script src="./app.js" defer></script>
+</body>
+</html>
